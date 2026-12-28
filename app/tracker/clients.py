@@ -199,9 +199,10 @@ class ArrClient:
         method: str,
         path: str,
         json_body: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
     ) -> Any:
         try:
-            response = self._client.request(method, path, json=json_body)
+            response = self._client.request(method, path, json=json_body, params=params)
             response.raise_for_status()
             return response.json() if response.content else None
         except httpx.HTTPError as exc:
@@ -231,6 +232,10 @@ class RadarrClient(ArrClient):
         data = self._request("GET", "/api/v3/movie")
         return data if isinstance(data, list) else []
 
+    def find_movies_by_tmdb(self, tmdb_id: str) -> list[dict[str, Any]]:
+        data = self._request("GET", "/api/v3/movie", params={"tmdbId": tmdb_id})
+        return data if isinstance(data, list) else []
+
     def add_tag(self, movie_id: int, tag_id: int) -> None:
         """Atomically append a tag without modifying unrelated movie fields or tags."""
         self._request(
@@ -243,6 +248,10 @@ class RadarrClient(ArrClient):
 class SonarrClient(ArrClient):
     def list_series(self) -> list[dict[str, Any]]:
         data = self._request("GET", "/api/v3/series")
+        return data if isinstance(data, list) else []
+
+    def find_series_by_tvdb(self, tvdb_id: str) -> list[dict[str, Any]]:
+        data = self._request("GET", "/api/v3/series", params={"tvdbId": tvdb_id})
         return data if isinstance(data, list) else []
 
     def add_tag(self, series_id: int, tag_id: int) -> None:

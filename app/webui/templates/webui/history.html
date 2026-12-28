@@ -114,6 +114,8 @@
                     <span class="pill pill-green">Tag applied</span>
                   {% elif log.event_type == 'watch_recorded' %}
                     <span class="pill pill-cyan">Watched</span>
+                  {% elif log.event_type == 'media_added' %}
+                    <span class="pill pill-green">Media added</span>
                   {% elif log.event_type == 'mark_unplayed' %}
                     <span class="pill pill-amber">Unplayed</span>
                   {% elif log.event_type == 'sync_failed' %}

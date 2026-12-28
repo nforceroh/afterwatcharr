@@ -257,6 +257,7 @@ class ActivityLog(models.Model):
 
     class EventType(models.TextChoices):
         WATCH_RECORDED = "watch_recorded", "Watch recorded"
+        MEDIA_ADDED = "media_added", "Media added"
         MARK_UNPLAYED = "mark_unplayed", "Marked unplayed (ignored)"
         TAG_APPLIED = "tag_applied", "Tag applied"
         SYNC_STARTED = "sync_started", "Sync started"

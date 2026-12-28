@@ -257,6 +257,108 @@ def sync_emby_users(client: EmbyClient) -> int:
     return count
 
 
+def _upsert_arr_item(
+    instance: ArrInstance,
+    raw: dict[str, Any],
+    tag_map: dict[int, str],
+    media_kind: str,
+    now: datetime,
+) -> ArrLibraryLink:
+    external_id = int(raw["id"])
+    title = str(raw.get("title", "")).strip() or f"Item {external_id}"
+    year = raw.get("year") or None
+    stats = raw.get("statistics") or {}
+    season_count = int(stats.get("seasonCount") or len(raw.get("seasons") or []) or 0)
+    episode_count = int(stats.get("episodeCount") or stats.get("totalEpisodeCount") or 0)
+    size_on_disk = int(raw.get("sizeOnDisk") or stats.get("sizeOnDisk") or 0)
+    poster_url = extract_remote_poster(raw.get("images"))
+    tag_labels = sorted(
+        {tag_map[int(tid)] for tid in (raw.get("tags") or []) if int(tid) in tag_map}
+    )
+
+    media_item = find_or_create_media_item(
+        media_kind,
+        title,
+        year=year,
+        tmdb_id=str(raw.get("tmdbId") or ""),
+        imdb_id=str(raw.get("imdbId") or "").lower(),
+        tvdb_id=str(raw.get("tvdbId") or ""),
+        overview=str(raw.get("overview") or ""),
+        poster_url=poster_url,
+        season_count=season_count,
+        episode_count=episode_count,
+    )
+
+    link, created = ArrLibraryLink.objects.get_or_create(
+        arr_instance=instance,
+        external_id=external_id,
+        defaults={
+            "media_item": media_item,
+            "title": title,
+            "path": str(raw.get("path") or ""),
+            "size_on_disk": size_on_disk,
+            "current_tags": tag_labels,
+            "poster_url": poster_url,
+            "last_synced_at": now,
+        },
+    )
+    if not created:
+        link.media_item = media_item
+        link.title = title
+        link.path = str(raw.get("path") or "")
+        link.size_on_disk = size_on_disk
+        link.current_tags = tag_labels
+        link.poster_url = poster_url
+        link.last_synced_at = now
+        link.save()
+    return link
+
+
+def link_media_item_to_arr(media_item: MediaItem) -> int:
+    """Look up a single new MediaItem in matching enabled *arr instances and link it."""
+    if media_item.kind == MediaItem.Kind.MOVIE:
+        arr_kind = ArrInstance.Kind.RADARR
+        if not media_item.tmdb_id:
+            return 0
+    elif media_item.kind == MediaItem.Kind.SERIES:
+        arr_kind = ArrInstance.Kind.SONARR
+        if not media_item.tvdb_id:
+            return 0
+    else:
+        return 0
+
+    now = timezone.now()
+    linked_count = 0
+    for instance in ArrInstance.objects.filter(kind=arr_kind, enabled=True):
+        try:
+            with build_arr_client(
+                instance.kind,
+                instance.url,
+                instance.api_key,
+                timeout=settings.HTTP_TIMEOUT_SECONDS,
+            ) as client:
+                if isinstance(client, RadarrClient):
+                    matches = client.find_movies_by_tmdb(media_item.tmdb_id)
+                elif isinstance(client, SonarrClient):
+                    matches = client.find_series_by_tvdb(media_item.tvdb_id)
+                else:
+                    matches = []
+                if not matches:
+                    continue
+                tag_map = client.list_tags()
+                for raw in matches:
+                    _upsert_arr_item(instance, raw, tag_map, media_item.kind, now)
+                    linked_count += 1
+        except ClientError as exc:
+            logger.warning(
+                "Could not look up %s on %s: %s",
+                media_item.title,
+                instance.name,
+                exc,
+            )
+    return linked_count
+
+
 def sync_arr_instance(instance: ArrInstance, client: ArrClient | None = None) -> int:
     owns_client = client is None
     if client is None:
@@ -280,53 +382,7 @@ def sync_arr_instance(instance: ArrInstance, client: ArrClient | None = None) ->
 
         synced = 0
         for raw in raw_items:
-            external_id = int(raw["id"])
-            title = str(raw.get("title", "")).strip() or f"Item {external_id}"
-            year = raw.get("year") or None
-            stats = raw.get("statistics") or {}
-            season_count = int(stats.get("seasonCount") or len(raw.get("seasons") or []) or 0)
-            episode_count = int(stats.get("episodeCount") or stats.get("totalEpisodeCount") or 0)
-            size_on_disk = int(raw.get("sizeOnDisk") or stats.get("sizeOnDisk") or 0)
-            poster_url = extract_remote_poster(raw.get("images"))
-            tag_labels = sorted(
-                {tag_map[int(tid)] for tid in (raw.get("tags") or []) if int(tid) in tag_map}
-            )
-
-            media_item = find_or_create_media_item(
-                media_kind,
-                title,
-                year=year,
-                tmdb_id=str(raw.get("tmdbId") or ""),
-                imdb_id=str(raw.get("imdbId") or "").lower(),
-                tvdb_id=str(raw.get("tvdbId") or ""),
-                overview=str(raw.get("overview") or ""),
-                poster_url=poster_url,
-                season_count=season_count,
-                episode_count=episode_count,
-            )
-
-            link, created = ArrLibraryLink.objects.get_or_create(
-                arr_instance=instance,
-                external_id=external_id,
-                defaults={
-                    "media_item": media_item,
-                    "title": title,
-                    "path": str(raw.get("path") or ""),
-                    "size_on_disk": size_on_disk,
-                    "current_tags": tag_labels,
-                    "poster_url": poster_url,
-                    "last_synced_at": now,
-                },
-            )
-            if not created:
-                link.media_item = media_item
-                link.title = title
-                link.path = str(raw.get("path") or "")
-                link.size_on_disk = size_on_disk
-                link.current_tags = tag_labels
-                link.poster_url = poster_url
-                link.last_synced_at = now
-                link.save()
+            _upsert_arr_item(instance, raw, tag_map, media_kind, now)
             synced += 1
 
         instance.last_synced_at = now
@@ -617,6 +673,8 @@ def record_watch(
 
     unmatched = True
     if media_item is not None:
+        if apply_tags and not media_item.arr_links.exists():
+            link_media_item_to_arr(media_item)
         unmatched = not media_item.arr_links.exists()
 
     record = WatchRecord.objects.create(
@@ -679,6 +737,20 @@ def resolve_emby_item(
             overview=str(raw_item.get("Overview") or ""),
         )
         return media_item, None, WatchRecord.ItemKind.MOVIE, name, None, None
+
+    if emby_type == "series":
+        ids = normalize_provider_ids(raw_item.get("ProviderIds"))
+        media_item = find_or_create_media_item(
+            MediaItem.Kind.SERIES,
+            name or "Unknown Series",
+            year=year,
+            tmdb_id=ids["tmdb_id"],
+            imdb_id=ids["imdb_id"],
+            tvdb_id=ids["tvdb_id"],
+            emby_item_id=emby_item_id,
+            overview=str(raw_item.get("Overview") or ""),
+        )
+        return media_item, None, WatchRecord.ItemKind.UNKNOWN, name, None, None
 
     if emby_type == "episode":
         series_id = str(raw_item.get("SeriesId") or "").strip()
@@ -952,13 +1024,68 @@ def run_sync_all(triggered_by: str = "webui") -> SyncRun:
         return run
 
 
+def handle_library_new(raw_item: dict[str, Any], app_settings: AppSettings) -> dict[str, Any]:
+    """Ingest a newly added Movie, Series, or Episode from Emby's library.new webhook."""
+    emby_type = str(raw_item.get("Type") or "").lower()
+    if emby_type not in {"movie", "series", "episode"}:
+        return {"status": "ignored", "reason": f"unsupported_item_type:{emby_type}"}
+
+    client_ctx: EmbyClient | None = None
+    try:
+        if app_settings.emby_configured:
+            client_ctx = EmbyClient(
+                app_settings.emby_url,
+                app_settings.emby_api_key,
+                timeout=settings.HTTP_TIMEOUT_SECONDS,
+            )
+        media_item, episode, _, item_title, _, _ = resolve_emby_item(client_ctx, raw_item)
+    finally:
+        if client_ctx is not None:
+            client_ctx.close()
+
+    if media_item is None:
+        return {"status": "ignored", "reason": "unresolved_item"}
+
+    linked = 0
+    if not media_item.arr_links.exists():
+        linked = link_media_item_to_arr(media_item)
+
+    if linked:
+        relink_unmatched_records()
+
+    ActivityLog.objects.create(
+        event_type=ActivityLog.EventType.MEDIA_ADDED,
+        message=(
+            f"Added {emby_type} '{item_title or media_item.title}' from Emby library.new "
+            f"({linked} *arr link(s) added)."
+        ),
+        media_item=media_item,
+        metadata={
+            "emby_item_id": str(raw_item.get("Id") or "").strip(),
+            "emby_type": emby_type,
+            "arr_links_added": linked,
+        },
+    )
+    return {
+        "status": "media_added",
+        "media_item_id": media_item.pk,
+        "episode_id": episode.pk if episode else None,
+        "arr_links_added": linked,
+    }
+
+
 def handle_emby_webhook(payload: dict[str, Any]) -> dict[str, Any]:
-    """Process real-time Emby webhook events (playback.stop, item.markplayed/unplayed)."""
+    """Process real-time Emby webhook events (library.new, playback.stop, item.mark*)."""
     event = str(payload.get("Event") or "").strip().lower()
     raw_user = payload.get("User") or {}
     raw_item = payload.get("Item") or {}
     raw_session = payload.get("Session") or {}
     playback_info = payload.get("PlaybackInfo") or {}
+
+    if event == "library.new":
+        if not raw_item:
+            return {"status": "ignored", "reason": "missing_item"}
+        return handle_library_new(raw_item, AppSettings.load())
 
     user_id = str(raw_user.get("Id") or raw_session.get("UserId") or "").strip()
     username = str(raw_user.get("Name") or raw_session.get("UserName") or user_id).strip()

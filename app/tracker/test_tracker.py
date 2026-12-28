@@ -416,3 +416,104 @@ def test_merge_duplicate_media_items_merges_series_and_deduplicates_watches():
     assert Episode.objects.get(media_item=winner, episode_number=1).title == "The End"
     assert winner.watch_records.count() == 2
     assert winner.watch_records.filter(unmatched=True).count() == 0
+
+
+@pytest.mark.django_db
+def test_library_new_webhook_adds_movie_and_links_radarr():
+    radarr = ArrInstance.objects.create(
+        name="Radarr",
+        kind=ArrInstance.Kind.RADARR,
+        url="http://radarr:7878",
+        api_key="k",
+    )
+    fake_radarr = MagicMock(spec=RadarrClient)
+    fake_radarr.__enter__.return_value = fake_radarr
+    fake_radarr.__exit__.return_value = None
+    fake_radarr.find_movies_by_tmdb.return_value = [
+        {
+            "id": 77,
+            "title": "New Release",
+            "year": 2026,
+            "tmdbId": 555123,
+            "imdbId": "tt5551234",
+            "tags": [],
+        }
+    ]
+    fake_radarr.list_tags.return_value = {}
+
+    with patch("tracker.services.build_arr_client", return_value=fake_radarr):
+        result = handle_emby_webhook(
+            {
+                "Event": "library.new",
+                "Item": {
+                    "Id": "emby-777",
+                    "Name": "New Release",
+                    "Type": "Movie",
+                    "ProductionYear": 2026,
+                    "ProviderIds": {"Tmdb": "555123", "Imdb": "tt5551234"},
+                },
+            }
+        )
+
+    assert result["status"] == "media_added"
+    assert result["arr_links_added"] == 1
+    movie = MediaItem.objects.get(tmdb_id="555123")
+    assert ArrLibraryLink.objects.filter(arr_instance=radarr, media_item=movie).exists()
+    assert ActivityLog.objects.filter(event_type=ActivityLog.EventType.MEDIA_ADDED).exists()
+
+
+@pytest.mark.django_db
+def test_library_new_webhook_episode_links_sonarr_and_records_episode():
+    ArrInstance.objects.create(
+        name="Sonarr",
+        kind=ArrInstance.Kind.SONARR,
+        url="http://sonarr:8989",
+        api_key="k",
+    )
+    app_settings = AppSettings.load()
+    app_settings.emby_url = "http://emby:8096"
+    app_settings.emby_api_key = "emby-key"
+    app_settings.save()
+
+    fake_emby = MagicMock()
+    fake_emby.__enter__.return_value = fake_emby
+    fake_emby.__exit__.return_value = None
+    fake_emby.get_series.return_value = {
+        "Id": "ser-200",
+        "Name": "New Show",
+        "ProductionYear": 2026,
+        "ProviderIds": {"Tvdb": "999888"},
+    }
+
+    fake_sonarr = MagicMock(spec=SonarrClient)
+    fake_sonarr.__enter__.return_value = fake_sonarr
+    fake_sonarr.__exit__.return_value = None
+    fake_sonarr.find_series_by_tvdb.return_value = [
+        {"id": 42, "title": "New Show", "year": 2026, "tvdbId": 999888, "tags": []}
+    ]
+    fake_sonarr.list_tags.return_value = {}
+
+    with (
+        patch("tracker.services.EmbyClient", return_value=fake_emby),
+        patch("tracker.services.build_arr_client", return_value=fake_sonarr),
+    ):
+        result = handle_emby_webhook(
+            {
+                "Event": "library.new",
+                "Item": {
+                    "Id": "ep-201",
+                    "Name": "Pilot",
+                    "Type": "Episode",
+                    "SeriesId": "ser-200",
+                    "SeriesName": "New Show",
+                    "ParentIndexNumber": 1,
+                    "IndexNumber": 1,
+                },
+            }
+        )
+
+    assert result["status"] == "media_added"
+    assert result["arr_links_added"] == 1
+    show = MediaItem.objects.get(tvdb_id="999888")
+    assert Episode.objects.filter(media_item=show, season_number=1, episode_number=1).exists()
+    assert show.arr_links.count() == 1
