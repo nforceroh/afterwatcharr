@@ -31,6 +31,7 @@ from tracker.models import (
     SyncRun,
     WatchRecord,
 )
+from tracker.sync_lock import sync_lock
 
 logger = logging.getLogger("tracker")
 
@@ -141,8 +142,17 @@ def find_or_create_media_item(
         tmdb_id=tmdb_id,
         imdb_id=imdb_id,
         tvdb_id=tvdb_id,
-        emby_item_id=emby_item_id,
     )
+    if emby_item_id:
+        emby_item = _find_media_item(kind, emby_item_id=emby_item_id)
+        if item is not None and emby_item is not None and item.pk != emby_item.pk:
+            if not item.emby_item_id:
+                item.emby_item_id = emby_item_id
+                item.save(update_fields=["emby_item_id", "updated_at"])
+                merge_duplicate_media_items()
+                item = _find_media_item(kind, emby_item_id=emby_item_id)
+        elif item is None:
+            item = emby_item
     if item is None:
         return MediaItem.objects.create(
             kind=kind,
@@ -174,7 +184,7 @@ def find_or_create_media_item(
     if year and not item.year:
         item.year = year
         changed_fields.append("year")
-    if title and item.title == "Unknown":
+    if title and item.title in {"Unknown", "Unknown Movie", "Unknown Series"}:
         item.title = title
         changed_fields.append("title")
     if season_count and season_count > item.season_count:
@@ -315,7 +325,7 @@ def _upsert_arr_item(
 
 
 def link_media_item_to_arr(media_item: MediaItem) -> int:
-    """Look up a single new MediaItem in matching enabled *arr instances and link it."""
+    """Look up a MediaItem in matching enabled *arr instances that do not yet link it."""
     if media_item.kind == MediaItem.Kind.MOVIE:
         arr_kind = ArrInstance.Kind.RADARR
         if not media_item.tmdb_id:
@@ -329,7 +339,9 @@ def link_media_item_to_arr(media_item: MediaItem) -> int:
 
     now = timezone.now()
     linked_count = 0
-    for instance in ArrInstance.objects.filter(kind=arr_kind, enabled=True):
+    for instance in ArrInstance.objects.filter(kind=arr_kind, enabled=True).exclude(
+        links__media_item=media_item
+    ):
         try:
             with build_arr_client(
                 instance.kind,
@@ -347,8 +359,15 @@ def link_media_item_to_arr(media_item: MediaItem) -> int:
                     continue
                 tag_map = client.list_tags()
                 for raw in matches:
-                    _upsert_arr_item(instance, raw, tag_map, media_item.kind, now)
-                    linked_count += 1
+                    link = _upsert_arr_item(instance, raw, tag_map, media_item.kind, now)
+                    if link.media_item_id == media_item.pk:
+                        linked_count += 1
+                    else:
+                        logger.warning(
+                            "Could not link %s to %s: provider IDs match a different media item",
+                            media_item.title,
+                            instance.name,
+                        )
         except ClientError as exc:
             logger.warning(
                 "Could not look up %s on %s: %s",
@@ -356,6 +375,9 @@ def link_media_item_to_arr(media_item: MediaItem) -> int:
                 instance.name,
                 exc,
             )
+    if linked_count:
+        relink_unmatched_records(media_item)
+        reconcile_media_watch_tags(media_item)
     return linked_count
 
 
@@ -425,6 +447,21 @@ def merge_duplicate_media_items(dedup_window_minutes: int = 5) -> int:
             winner_has_links = winner.arr_links.exists()
 
             for loser in losers:
+                changed_fields = []
+                for field in ("tmdb_id", "imdb_id", "tvdb_id", "overview", "poster_url", "year"):
+                    if not getattr(winner, field) and getattr(loser, field):
+                        setattr(winner, field, getattr(loser, field))
+                        changed_fields.append(field)
+                if winner.title in {"Unknown", "Unknown Movie", "Unknown Series"} and loser.title:
+                    winner.title = loser.title
+                    changed_fields.append("title")
+                for field in ("season_count", "episode_count"):
+                    if getattr(loser, field) > getattr(winner, field):
+                        setattr(winner, field, getattr(loser, field))
+                        changed_fields.append(field)
+                if changed_fields:
+                    winner.save(update_fields=[*changed_fields, "updated_at"])
+
                 # Move any ArrLibraryLinks not already present on the winner.
                 for link in loser.arr_links.all():
                     link.media_item = winner
@@ -486,12 +523,14 @@ def merge_duplicate_media_items(dedup_window_minutes: int = 5) -> int:
     return merged_count
 
 
-def relink_unmatched_records() -> int:
+def relink_unmatched_records(media_item: MediaItem | None = None) -> int:
     """Re-evaluate unmatched WatchRecords once *arr libraries are synced."""
     has_link = ArrLibraryLink.objects.filter(media_item=OuterRef("media_item_id"))
+    records = WatchRecord.objects.filter(unmatched=True, media_item__isnull=False)
+    if media_item is not None:
+        records = records.filter(media_item=media_item)
     updated = (
-        WatchRecord.objects.filter(unmatched=True, media_item__isnull=False)
-        .annotate(is_linked=Exists(has_link))
+        records.annotate(is_linked=Exists(has_link))
         .filter(is_linked=True)
         .update(unmatched=False)
     )
@@ -638,6 +677,14 @@ def reconcile_all_tags(app_settings: AppSettings | None = None) -> int:
     return total_applied
 
 
+def reconcile_media_watch_tags(media_item: MediaItem) -> int:
+    """Retry tags for existing watches when new *arr links become available."""
+    users = EmbyUser.objects.filter(
+        ignored=False, watch_records__media_item=media_item
+    ).distinct()
+    return sum(apply_managed_tags_for_media(user, media_item) for user in users)
+
+
 def record_watch(
     user: EmbyUser,
     *,
@@ -669,11 +716,16 @@ def record_watch(
         watched_at=watched_at,
         window_minutes=app_settings.dedup_window_minutes,
     ):
+        if apply_tags and media_item is not None:
+            link_media_item_to_arr(media_item)
+            if media_item.arr_links.exists():
+                relink_unmatched_records(media_item)
+                apply_managed_tags_for_media(user, media_item, app_settings)
         return None
 
     unmatched = True
     if media_item is not None:
-        if apply_tags and not media_item.arr_links.exists():
+        if apply_tags:
             link_media_item_to_arr(media_item)
         unmatched = not media_item.arr_links.exists()
 
@@ -712,6 +764,49 @@ def record_watch(
     if apply_tags and media_item is not None and not unmatched:
         apply_managed_tags_for_media(user, media_item, app_settings)
     return record
+
+
+def _hydrate_emby_item(client: EmbyClient | None, raw_item: dict[str, Any]) -> dict[str, Any]:
+    """Fill missing webhook fields from Emby so immediate watches can be linked and displayed."""
+    item_id = str(raw_item.get("Id") or "").strip()
+    if client is None or not item_id:
+        return raw_item
+    item_type = str(raw_item.get("Type") or "").lower()
+    if item_type not in {"", "movie", "series", "episode"}:
+        return raw_item
+    if item_type == "movie" or item_type == "series":
+        provider_ids = normalize_provider_ids(raw_item.get("ProviderIds"))
+        provider_key = "tmdb_id" if item_type == "movie" else "tvdb_id"
+        needs_lookup = not raw_item.get("Name") or not provider_ids[provider_key]
+    elif item_type == "episode":
+        needs_lookup = (
+            not raw_item.get("SeriesId")
+            or not raw_item.get("SeriesName")
+            or raw_item.get("ParentIndexNumber") is None
+            or raw_item.get("IndexNumber") is None
+        )
+    else:
+        needs_lookup = True
+    if not needs_lookup:
+        return raw_item
+
+    fetched = client.get_item_by_id(item_id)
+    if not fetched:
+        return raw_item
+    return _merge_emby_item(fetched, raw_item)
+
+
+def _merge_emby_item(fetched: dict[str, Any], raw_item: dict[str, Any]) -> dict[str, Any]:
+    merged = {
+        **fetched,
+        **{key: value for key, value in raw_item.items() if value not in (None, "", {}, [])},
+    }
+    for key in ("ProviderIds", "UserData"):
+        fetched_values = fetched.get(key)
+        raw_values = raw_item.get(key)
+        if isinstance(fetched_values, dict) and isinstance(raw_values, dict):
+            merged[key] = {**fetched_values, **raw_values}
+    return merged
 
 
 def resolve_emby_item(
@@ -938,8 +1033,21 @@ def ingest_playback_reporting_backfill(
     return stats
 
 
-def run_sync_all(triggered_by: str = "webui") -> SyncRun:
+def run_sync_all(triggered_by: str = "webui") -> SyncRun | None:
     """Run full backfill + *arr library sync + unmatched relink + append-only tag sync."""
+    with sync_lock() as acquired:
+        if not acquired:
+            return None
+        stale = SyncRun.objects.filter(status=SyncRun.Status.RUNNING)
+        for old in stale:
+            old.status = SyncRun.Status.FAILED
+            old.finished_at = timezone.now()
+            old.error = "Sync interrupted; its process did not release the sync lease."
+            old.save(update_fields=["status", "finished_at", "error"])
+        return _run_sync_all(triggered_by)
+
+
+def _run_sync_all(triggered_by: str) -> SyncRun:
     app_settings = AppSettings.load()
     run = SyncRun.objects.create(status=SyncRun.Status.RUNNING, triggered_by=triggered_by)
     ActivityLog.objects.create(
@@ -1027,7 +1135,7 @@ def run_sync_all(triggered_by: str = "webui") -> SyncRun:
 def handle_library_new(raw_item: dict[str, Any], app_settings: AppSettings) -> dict[str, Any]:
     """Ingest a newly added Movie, Series, or Episode from Emby's library.new webhook."""
     emby_type = str(raw_item.get("Type") or "").lower()
-    if emby_type not in {"movie", "series", "episode"}:
+    if emby_type and emby_type not in {"movie", "series", "episode"}:
         return {"status": "ignored", "reason": f"unsupported_item_type:{emby_type}"}
 
     client_ctx: EmbyClient | None = None
@@ -1038,7 +1146,13 @@ def handle_library_new(raw_item: dict[str, Any], app_settings: AppSettings) -> d
                 app_settings.emby_api_key,
                 timeout=settings.HTTP_TIMEOUT_SECONDS,
             )
-        media_item, episode, _, item_title, _, _ = resolve_emby_item(client_ctx, raw_item)
+        raw_item = _hydrate_emby_item(client_ctx, raw_item)
+        emby_type = str(raw_item.get("Type") or "").lower()
+        if emby_type not in {"movie", "series", "episode"}:
+            return {"status": "ignored", "reason": f"unsupported_item_type:{emby_type}"}
+        media_item, episode, _, item_title, _, _ = resolve_emby_item(
+            client_ctx, raw_item
+        )
     finally:
         if client_ctx is not None:
             client_ctx.close()
@@ -1046,12 +1160,9 @@ def handle_library_new(raw_item: dict[str, Any], app_settings: AppSettings) -> d
     if media_item is None:
         return {"status": "ignored", "reason": "unresolved_item"}
 
-    linked = 0
-    if not media_item.arr_links.exists():
-        linked = link_media_item_to_arr(media_item)
-
-    if linked:
-        relink_unmatched_records()
+    linked = link_media_item_to_arr(media_item)
+    if not linked and media_item.arr_links.exists():
+        reconcile_media_watch_tags(media_item)
 
     ActivityLog.objects.create(
         event_type=ActivityLog.EventType.MEDIA_ADDED,
@@ -1155,7 +1266,7 @@ def handle_emby_webhook(payload: dict[str, Any]) -> dict[str, Any]:
             ) as emby_client:
                 fetched = emby_client.get_item(user_id, emby_item_id)
                 if fetched:
-                    raw_item = fetched
+                    raw_item = _merge_emby_item(fetched, raw_item)
                     confirmed_played = bool((fetched.get("UserData") or {}).get("Played"))
         if not confirmed_played:
             return {"status": "ignored", "reason": "not_completed"}
@@ -1169,7 +1280,7 @@ def handle_emby_webhook(payload: dict[str, Any]) -> dict[str, Any]:
                 timeout=settings.HTTP_TIMEOUT_SECONDS,
             )
         media_item, episode, item_kind, item_title, s_num, e_num = resolve_emby_item(
-            client_ctx, raw_item
+            client_ctx, _hydrate_emby_item(client_ctx, raw_item)
         )
     finally:
         if client_ctx is not None:

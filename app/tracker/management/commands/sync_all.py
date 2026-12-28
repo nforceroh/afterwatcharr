@@ -17,6 +17,9 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options) -> None:
         run = run_sync_all(triggered_by=options["triggered_by"])
+        if run is None:
+            self.stdout.write("A sync is already running.")
+            return
         self.stdout.write(json.dumps({"status": run.status, "summary": run.summary}, indent=2))
         if run.status != "completed":
             raise SystemExit(1)

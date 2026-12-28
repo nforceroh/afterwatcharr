@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from django.test import Client
 from django.urls import reverse
+from django.utils import timezone
 
 from tracker.clients import EmbyClient, RadarrClient, SonarrClient
 from tracker.models import (
@@ -17,8 +18,11 @@ from tracker.models import (
     EmbyUser,
     Episode,
     MediaItem,
+    SyncLock,
+    SyncRun,
     WatchRecord,
 )
+from tracker.scheduler import run_scheduled_sync
 from tracker.services import (
     handle_emby_webhook,
     ingest_playback_reporting_backfill,
@@ -27,8 +31,10 @@ from tracker.services import (
     record_watch,
     relink_unmatched_records,
     resolve_emby_item,
+    run_sync_all,
     sync_arr_instance,
 )
+from tracker.sync_lock import sync_lock
 
 
 @pytest.mark.django_db
@@ -517,3 +523,276 @@ def test_library_new_webhook_episode_links_sonarr_and_records_episode():
     show = MediaItem.objects.get(tvdb_id="999888")
     assert Episode.objects.filter(media_item=show, season_number=1, episode_number=1).exists()
     assert show.arr_links.count() == 1
+
+
+@pytest.mark.django_db
+def test_immediate_watch_hydrates_minimal_item_and_links_all_radarr_instances():
+    cfg = AppSettings.load()
+    cfg.emby_url = "http://emby:8096"
+    cfg.emby_api_key = "key"
+    cfg.save()
+    for name in ("Radarr HD", "Radarr 4K"):
+        ArrInstance.objects.create(
+            name=name, kind=ArrInstance.Kind.RADARR, url="http://radarr:7878", api_key="k"
+        )
+
+    emby = MagicMock(spec=EmbyClient)
+    emby.get_item_by_id.return_value = {
+        "Id": "movie-1",
+        "Type": "Movie",
+        "Name": "New Movie",
+        "ProviderIds": {"Tmdb": "12345"},
+    }
+    radarr = MagicMock(spec=RadarrClient)
+    radarr.__enter__.return_value = radarr
+    radarr.find_movies_by_tmdb.return_value = [
+        {"id": 5, "title": "New Movie", "tmdbId": 12345, "tags": []}
+    ]
+    radarr.list_tags.return_value = {}
+    radarr.ensure_tag.return_value = 7
+
+    with (
+        patch("tracker.services.EmbyClient", return_value=emby),
+        patch("tracker.services.build_arr_client", return_value=radarr),
+    ):
+        result = handle_emby_webhook(
+            {
+                "Event": "item.markplayed",
+                "User": {"Id": "user-1", "Name": "Alice"},
+                "Item": {"Id": "movie-1"},
+            }
+        )
+
+    assert result["status"] == "recorded"
+    assert result["unmatched"] is False
+    movie = MediaItem.objects.get()
+    assert (movie.title, movie.tmdb_id, movie.emby_item_id) == ("New Movie", "12345", "movie-1")
+    assert movie.arr_links.count() == 2
+    assert movie.watch_records.get().user.username == "Alice"
+    assert radarr.add_tag.call_count == 2
+    emby.get_item_by_id.assert_called_once_with("movie-1")
+
+
+@pytest.mark.django_db
+def test_library_new_without_user_hydrates_episode_and_reconciles_earlier_watches():
+    cfg = AppSettings.load()
+    cfg.emby_url = "http://emby:8096"
+    cfg.emby_api_key = "key"
+    cfg.save()
+    user = EmbyUser.objects.create(emby_user_id="user-1", username="Alice")
+    show = MediaItem.objects.create(
+        kind=MediaItem.Kind.SERIES, title="New Show", emby_item_id="series-1"
+    )
+    episode = Episode.objects.create(
+        media_item=show, season_number=1, episode_number=2, emby_item_id="episode-2"
+    )
+    record = record_watch(
+        user,
+        source=WatchRecord.Source.WEBHOOK,
+        watched_at=datetime(2026, 12, 1, 20, 0, tzinfo=UTC),
+        media_item=show,
+        episode=episode,
+        emby_item_id="episode-2",
+        item_kind=WatchRecord.ItemKind.EPISODE,
+        apply_tags=False,
+    )
+    assert record is not None and record.unmatched
+    sonarr = ArrInstance.objects.create(
+        name="Sonarr", kind=ArrInstance.Kind.SONARR, url="http://sonarr:8989", api_key="k"
+    )
+    emby = MagicMock(spec=EmbyClient)
+    emby.get_item_by_id.return_value = {
+        "Id": "episode-2",
+        "Type": "Episode",
+        "Name": "Second Episode",
+        "SeriesId": "series-1",
+        "SeriesName": "New Show",
+        "ParentIndexNumber": 1,
+        "IndexNumber": 2,
+    }
+    emby.get_series.return_value = {"ProviderIds": {"Tvdb": "12345"}}
+    sonarr_client = MagicMock(spec=SonarrClient)
+    sonarr_client.__enter__.return_value = sonarr_client
+    sonarr_client.find_series_by_tvdb.return_value = [
+        {"id": 8, "title": "New Show", "tvdbId": 12345, "tags": []}
+    ]
+    sonarr_client.list_tags.return_value = {}
+    sonarr_client.ensure_tag.return_value = 9
+
+    with (
+        patch("tracker.services.EmbyClient", return_value=emby),
+        patch("tracker.services.build_arr_client", return_value=sonarr_client),
+    ):
+        result = handle_emby_webhook({"Event": "library.new", "Item": {"Id": "episode-2"}})
+
+    assert result["status"] == "media_added"
+    assert result["episode_id"] == episode.pk
+    assert result["arr_links_added"] == 1
+    assert sonarr.links.get().media_item_id == show.pk
+    record.refresh_from_db()
+    episode.refresh_from_db()
+    assert record.unmatched is False
+    assert episode.title == "Second Episode"
+    assert sonarr_client.add_tag.call_args.args == (8, 9)
+    assert WatchRecord.objects.count() == 1
+    emby.get_item_by_id.assert_called_once_with("episode-2")
+
+
+@pytest.mark.django_db
+def test_hydrated_watch_merges_media_previously_added_without_provider_ids():
+    cfg = AppSettings.load()
+    cfg.emby_url = "http://emby:8096"
+    cfg.emby_api_key = "key"
+    cfg.save()
+    user = EmbyUser.objects.create(emby_user_id="user-1", username="Alice")
+    bare = MediaItem.objects.create(
+        kind=MediaItem.Kind.MOVIE, title="Unknown Movie", emby_item_id="movie-1"
+    )
+    record = record_watch(
+        user,
+        source=WatchRecord.Source.WEBHOOK,
+        watched_at=datetime(2026, 12, 1, 20, 0, tzinfo=UTC),
+        media_item=bare,
+        item_kind=WatchRecord.ItemKind.MOVIE,
+        apply_tags=False,
+    )
+    assert record is not None
+    radarr = ArrInstance.objects.create(
+        name="Radarr", kind=ArrInstance.Kind.RADARR, url="http://radarr:7878", api_key="k"
+    )
+    arr_item = MediaItem.objects.create(
+        kind=MediaItem.Kind.MOVIE, title="New Movie", tmdb_id="12345"
+    )
+    ArrLibraryLink.objects.create(arr_instance=radarr, media_item=arr_item, external_id=5)
+    emby = MagicMock(spec=EmbyClient)
+    emby.get_item_by_id.return_value = {
+        "Id": "movie-1", "Type": "Movie", "Name": "New Movie", "ProviderIds": {"Tmdb": "12345"}
+    }
+    radarr_client = MagicMock(spec=RadarrClient)
+    radarr_client.ensure_tag.return_value = 7
+
+    with (
+        patch("tracker.services.EmbyClient", return_value=emby),
+        patch("tracker.services.build_arr_client", return_value=radarr_client),
+    ):
+        result = handle_emby_webhook(
+            {
+                "Event": "item.markplayed",
+                "Date": "2026-12-01T20:02:00Z",
+                "User": {"Id": "user-1"},
+                "Item": {"Id": "movie-1"},
+            }
+        )
+
+    assert result["status"] == "deduplicated"
+    assert MediaItem.objects.count() == 1
+    record.refresh_from_db()
+    assert record.media_item_id == arr_item.pk
+    assert record.unmatched is False
+    radarr_client.add_tag.assert_called_once_with(5, 7)
+
+
+def test_emby_get_item_by_id_uses_ids_query_param():
+    with EmbyClient("http://emby:8096", "tok") as client:
+        response = MagicMock()
+        response.json.return_value = {"Items": [{"Id": "item-1", "Type": "Movie"}]}
+        with patch.object(client._client, "get", return_value=response) as mock_get:
+            assert client.get_item_by_id("item-1") == {"Id": "item-1", "Type": "Movie"}
+        assert mock_get.call_args.args == ("/Items",)
+        assert mock_get.call_args.kwargs["params"]["Ids"] == "item-1"
+        assert "ProviderIds" in mock_get.call_args.kwargs["params"]["Fields"]
+
+
+@pytest.mark.django_db
+def test_json_library_new_merges_missing_provider_ids_and_preserves_event_fields(settings):
+    settings.WEBHOOK_SECRET = "secret"
+    cfg = AppSettings.load()
+    cfg.emby_url = "http://emby:8096"
+    cfg.emby_api_key = "key"
+    cfg.save()
+    emby = MagicMock(spec=EmbyClient)
+    emby.get_item_by_id.return_value = {
+        "Id": "movie-1",
+        "Type": "Movie",
+        "Name": "Fetched name",
+        "ProviderIds": {"Tmdb": "12345", "Imdb": "tt12345"},
+    }
+
+    with patch("tracker.services.EmbyClient", return_value=emby):
+        response = Client().post(
+            reverse("tracker:emby_webhook"),
+            data=json.dumps(
+                {
+                    "Event": "library.new",
+                    "Item": {
+                        "Id": "movie-1",
+                        "Type": "Movie",
+                        "Name": "Event name",
+                        "ProviderIds": {"Imdb": "tt12345"},
+                    },
+                }
+            ),
+            content_type="application/json",
+            HTTP_X_AFTERWATCHARR_TOKEN="secret",
+        )
+
+    assert response.status_code == 200
+    movie = MediaItem.objects.get()
+    assert (movie.title, movie.tmdb_id, movie.imdb_id) == ("Event name", "12345", "tt12345")
+    emby.get_item_by_id.assert_called_once_with("movie-1")
+
+
+@pytest.mark.django_db
+def test_scheduler_runs_when_due_and_manual_sync_resets_timer(settings):
+    settings.AUTO_SYNC_INTERVAL_SECONDS = 3600
+    now = timezone.now()
+    first = run_scheduled_sync(now)
+    assert first is not None and first.triggered_by == "scheduler"
+    assert run_scheduled_sync(now + timedelta(minutes=59)) is None
+    assert SyncRun.objects.count() == 1
+
+    manual = run_sync_all(triggered_by="webui:alice")
+    assert manual is not None
+    SyncRun.objects.filter(pk=manual.pk).update(started_at=now + timedelta(hours=1))
+    assert run_scheduled_sync(now + timedelta(hours=1, minutes=59)) is None
+    second = run_scheduled_sync(now + timedelta(hours=2))
+    assert second is not None and second.triggered_by == "scheduler"
+    assert SyncRun.objects.count() == 3
+
+
+@pytest.mark.django_db
+def test_sync_lease_prevents_overlap_and_marks_interrupted_runs_failed():
+    now = timezone.now()
+    stale = SyncRun.objects.create(status=SyncRun.Status.RUNNING, triggered_by="webui")
+    SyncLock.objects.create(pk=1, owner="previous", expires_at=now + timedelta(seconds=30))
+    with patch("tracker.scheduler.timezone.now", return_value=now):
+        assert run_scheduled_sync() is None
+    with patch("tracker.sync_lock.timezone.now", return_value=now):
+        assert run_sync_all() is None
+    assert SyncRun.objects.count() == 1
+
+    SyncLock.objects.filter(pk=1).update(expires_at=now - timedelta(seconds=1))
+    with patch("tracker.services.timezone.now", return_value=now):
+        recovered = run_sync_all(triggered_by="scheduler")
+    assert recovered is not None
+    stale.refresh_from_db()
+    assert stale.status == SyncRun.Status.FAILED
+    assert "interrupted" in stale.error
+    assert SyncRun.objects.count() == 2
+    assert SyncLock.objects.get(pk=1).owner == ""
+
+
+@pytest.mark.django_db
+def test_sync_lease_releases_after_failure_and_blocks_concurrent_acquisition():
+    with pytest.raises(ValueError, match="failure"), sync_lock() as acquired:
+        assert acquired
+        lock = SyncLock.objects.get(pk=1)
+        assert lock.owner
+        assert lock.expires_at is not None
+        with sync_lock() as second:
+            assert second is False
+        raise ValueError("failure")
+    lock.refresh_from_db()
+    assert lock.owner == "" and lock.expires_at is None
+    with sync_lock() as acquired:
+        assert acquired

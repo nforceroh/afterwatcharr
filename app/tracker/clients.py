@@ -24,6 +24,11 @@ def extract_remote_poster(images: list[dict[str, Any]] | None) -> str:
 class EmbyClient:
     """Thin client for Emby's core REST API and optional Playback Reporting plugin."""
 
+    ITEM_FIELDS = (
+        "ProviderIds,UserData,RunTimeTicks,SeriesId,SeriesName,"
+        "ParentIndexNumber,IndexNumber,PremiereDate,Overview,ProductionYear"
+    )
+
     def __init__(self, base_url: str, api_key: str, timeout: float = 30.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -71,21 +76,13 @@ class EmbyClient:
             "IsPlayed": "true",
             "Recursive": "true",
             "IncludeItemTypes": "Movie,Episode",
-            "Fields": (
-                "ProviderIds,UserData,RunTimeTicks,SeriesId,SeriesName,"
-                "ParentIndexNumber,IndexNumber,PremiereDate,Overview,ProductionYear"
-            ),
+            "Fields": self.ITEM_FIELDS,
         }
         data = self._get(f"/Users/{user_id}/Items", params=params)
         return data.get("Items", []) if isinstance(data, dict) else []
 
     def get_item(self, user_id: str, item_id: str) -> dict[str, Any] | None:
-        params = {
-            "Fields": (
-                "ProviderIds,UserData,RunTimeTicks,SeriesId,SeriesName,"
-                "ParentIndexNumber,IndexNumber,PremiereDate,Overview,ProductionYear"
-            ),
-        }
+        params = {"Fields": self.ITEM_FIELDS}
         try:
             response = self._client.get(f"/Users/{user_id}/Items/{item_id}", params=params)
             if response.status_code == 404:
@@ -99,6 +96,16 @@ class EmbyClient:
         except httpx.HTTPError as exc:
             logger.warning("Could not fetch Emby item %s for user %s: %s", item_id, user_id, exc)
             return None
+
+    def get_item_by_id(self, item_id: str) -> dict[str, Any] | None:
+        try:
+            data = self._get("/Items", params={"Ids": item_id, "Fields": self.ITEM_FIELDS})
+            items = data.get("Items", []) if isinstance(data, dict) else []
+            if items and isinstance(items[0], dict):
+                return items[0]
+        except ClientError as exc:
+            logger.warning("Could not fetch Emby item %s: %s", item_id, exc)
+        return None
 
     def get_series(self, series_id: str) -> dict[str, Any] | None:
         if not series_id:

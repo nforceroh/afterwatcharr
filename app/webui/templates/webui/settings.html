@@ -79,6 +79,16 @@
         <div class="help" style="margin-top:6px;">
           Enable <code>library.new</code>, <code>playback.stop</code>, <code>item.markplayed</code>, and <code>item.markunplayed</code> in Emby Webhooks.
           Secret is accepted via <code>?token=...</code> query param, <code>X-Afterwatcharr-Token</code> header, or <code>Authorization: Bearer ...</code>.
+          Use <code>application/json</code> if Emby offers a request content type; form-encoded <code>data</code> containing JSON is also accepted.
+          Configure the Emby API above so sparse webhook items can be resolved by ID.
+        </div>
+        <div class="help">
+          {% if auto_sync_enabled %}
+            Automatic Sync All runs every {{ auto_sync_interval_minutes }} minute{{ auto_sync_interval_minutes|pluralize }} while the app is running, and catches up after downtime.
+          {% else %}
+            Automatic Sync All is disabled.
+          {% endif %}
+          Manual syncs are still available.
         </div>
       </div>
 

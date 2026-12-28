@@ -318,3 +318,13 @@ class SyncRun(models.Model):
 
     def __str__(self) -> str:
         return f"SyncRun #{self.pk} ({self.status})"
+
+
+class SyncLock(models.Model):
+    """Database-backed lease shared by schedulers and manual syncs across processes."""
+
+    owner = models.CharField(max_length=36, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self) -> str:
+        return f"Sync lease ({self.owner or 'available'})"

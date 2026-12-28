@@ -14,11 +14,11 @@ Emby's Webhooks plugin (Emby Premiere) delivers real-time events (`playback.stop
 
 Combine all three sources behind a unified ingestion pipeline:
 
-1. **Webhooks** for real-time updates (authenticated with a shared secret via header or query parameter). On `playback.stop`, confirm completion against Emby before recording a watch record.
+1. **Webhooks** for real-time updates (authenticated with a shared secret via header or query parameter). On `playback.stop`, confirm completion against Emby before recording a watch record. `library.new` adds movies, series, and episodes; watch events also resolve missing media immediately, fetching sparse webhook items by ID from Emby when configured. New `*arr` links reconcile previous unmatched watch records and their tags.
 2. **Core Emby API** backfill to capture current `Played = true` items (including manual "mark played" toggles that Playback Reporting may not record) and each user's latest `LastPlayedDate`.
 3. **Playback Reporting plugin** (`POST /user_usage_stats/submit_custom_query`) backfill to import historical play events meeting a configurable completion threshold (default 90% of runtime).
 4. **Deduplication** across sources within a 5-minute window for the same Emby user ID and item.
-5. **Manual "Sync All" in the Web UI** runs backfill and tag reconciliation on demand (implemented as a reusable management command so a scheduled Kubernetes `CronJob` can be added later without redesign).
+5. **Sync All** runs backfill and tag reconciliation on demand in the Web UI and automatically hourly in the application. The development server and Gunicorn workers start the scheduler; a shared database lease prevents overlapping automatic/manual runs across workers and replicas. The latest sync start resets the hourly timer, and a sync interrupted by process failure is marked failed when its lease expires.
 
 ## Considered Options
 
@@ -29,4 +29,4 @@ Combine all three sources behind a unified ingestion pipeline:
 
 - Complete historical stats from day one (including unmatched items whose media was already deleted).
 - Slightly more ingestion complexity to reconcile and deduplicate overlapping sources idempotently.
-- No automatic background scheduler runs inside the web pod in v1; catch-up after downtime relies on the Web UI "Sync All" action (until/unless a `CronJob` is added).
+- The scheduler is built into the application; no Kubernetes `CronJob` is required. It checks for overdue work while the web process is running and catches up after downtime.

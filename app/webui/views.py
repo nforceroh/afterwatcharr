@@ -29,6 +29,7 @@ from tracker.models import (
     WatchRecord,
 )
 from tracker.services import run_sync_all, search_unmatched_media_filter
+from tracker.sync_lock import sync_is_running
 from webui.forms import AppSettingsForm, ArrInstanceForm, EmbyUserUpdateForm
 
 
@@ -513,6 +514,8 @@ def settings_view(request: HttpRequest) -> HttpResponse:
             "latest_sync": sync_runs[0] if sync_runs else None,
             "webhook_url": webhook_url,
             "webhook_secret_configured": bool(settings.WEBHOOK_SECRET),
+            "auto_sync_enabled": settings.AUTO_SYNC_ENABLED,
+            "auto_sync_interval_minutes": settings.AUTO_SYNC_INTERVAL_SECONDS // 60,
         },
     )
 
@@ -520,7 +523,7 @@ def settings_view(request: HttpRequest) -> HttpResponse:
 @login_required
 @require_POST
 def trigger_sync(request: HttpRequest) -> HttpResponse:
-    if SyncRun.objects.filter(status=SyncRun.Status.RUNNING).exists():
+    if sync_is_running():
         messages.info(request, "A Sync All run is already in progress.")
     else:
         _run_sync_in_background(triggered_by=f"webui:{request.user.username}")
@@ -538,7 +541,7 @@ def sync_status(request: HttpRequest) -> HttpResponse:
     if request.headers.get("Accept") == "application/json":
         return JsonResponse(
             {
-                "running": SyncRun.objects.filter(status=SyncRun.Status.RUNNING).exists(),
+                "running": sync_is_running(),
                 "latest": {
                     "id": latest.pk,
                     "status": latest.status,

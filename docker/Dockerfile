@@ -27,4 +27,4 @@ USER afterwatcharr
 
 EXPOSE 8000
 
-CMD ["sh", "-c", "python app/manage.py migrate --noinput && python app/manage.py bootstrap_admin && gunicorn afterwatcharr.wsgi:application --bind 0.0.0.0:8000 --workers 2 --timeout 30"]
+CMD ["sh", "-c", "python app/manage.py migrate --noinput && python app/manage.py bootstrap_admin && gunicorn --config python:afterwatcharr.gunicorn afterwatcharr.wsgi:application --bind 0.0.0.0:8000 --workers 2 --timeout 30"]

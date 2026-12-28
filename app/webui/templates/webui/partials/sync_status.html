@@ -9,6 +9,7 @@
     {% endif %}
     <span class="help">
       {{ latest_sync.started_at|date:"Y-m-d H:i:s" }}
+      · {{ latest_sync.triggered_by }}
       {% if latest_sync.summary %}
         · {{ latest_sync.summary.arr_items_synced|default:0 }} *arr items
         · {{ latest_sync.summary.emby_users_synced|default:0 }} users
