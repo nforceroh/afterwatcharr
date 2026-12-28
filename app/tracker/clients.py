@@ -87,9 +87,16 @@ class EmbyClient:
             ),
         }
         try:
-            data = self._get(f"/Users/{user_id}/Items/{item_id}", params=params)
+            response = self._client.get(f"/Users/{user_id}/Items/{item_id}", params=params)
+            if response.status_code == 404:
+                logger.debug(
+                    "Emby item %s not found (likely deleted) for user %s", item_id, user_id
+                )
+                return None
+            response.raise_for_status()
+            data = response.json()
             return data if isinstance(data, dict) else None
-        except ClientError as exc:
+        except httpx.HTTPError as exc:
             logger.warning("Could not fetch Emby item %s for user %s: %s", item_id, user_id, exc)
             return None
 
@@ -99,13 +106,18 @@ class EmbyClient:
         if series_id in self._series_cache:
             return self._series_cache[series_id]
         try:
+            # Emby serves item lookups by ID via GET /Items?Ids=<id> (GET /Items/<id> returns 404).
             data = self._get(
-                f"/Items/{series_id}",
-                params={"Fields": "ProviderIds,Overview,PremiereDate,ProductionYear"},
+                "/Items",
+                params={
+                    "Ids": series_id,
+                    "Fields": "ProviderIds,Overview,PremiereDate,ProductionYear",
+                },
             )
-            if isinstance(data, dict):
-                self._series_cache[series_id] = data
-                return data
+            items = data.get("Items", []) if isinstance(data, dict) else []
+            if items and isinstance(items[0], dict):
+                self._series_cache[series_id] = items[0]
+                return items[0]
         except ClientError as exc:
             logger.warning("Could not fetch Emby series %s: %s", series_id, exc)
         return None
@@ -114,8 +126,9 @@ class EmbyClient:
         if not item_id:
             return None
         try:
-            data = self._get(f"/Items/{item_id}", params={"Fields": "RunTimeTicks"})
-            ticks = data.get("RunTimeTicks") if isinstance(data, dict) else None
+            data = self._get("/Items", params={"Ids": item_id, "Fields": "RunTimeTicks"})
+            items = data.get("Items", []) if isinstance(data, dict) else []
+            ticks = items[0].get("RunTimeTicks") if (items and isinstance(items[0], dict)) else None
             if ticks:
                 return int(ticks) // 10_000_000
         except ClientError:

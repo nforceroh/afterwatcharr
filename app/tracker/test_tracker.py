@@ -8,7 +8,7 @@ import pytest
 from django.test import Client
 from django.urls import reverse
 
-from tracker.clients import RadarrClient, SonarrClient
+from tracker.clients import EmbyClient, RadarrClient, SonarrClient
 from tracker.models import (
     ActivityLog,
     AppSettings,
@@ -303,3 +303,20 @@ def test_healthz():
     resp = client.get(reverse("tracker:healthz"))
     assert resp.status_code == 200
     assert resp.json() == {"status": "ok"}
+
+
+def test_emby_get_series_uses_ids_query_param():
+    with EmbyClient("http://emby:8096", "tok") as client:
+        mock_response = MagicMock()
+        mock_response.json.return_value = {
+            "Items": [{"Id": "139988", "Name": "Tulsa King", "ProviderIds": {"Tvdb": "413215"}}]
+        }
+        mock_response.raise_for_status.return_value = None
+        with patch.object(client._client, "get", return_value=mock_response) as mock_get:
+            series = client.get_series("139988")
+            assert series is not None and series["Name"] == "Tulsa King"
+            mock_get.assert_called_once()
+            path_arg = mock_get.call_args.args[0]
+            params_arg = mock_get.call_args.kwargs["params"]
+            assert path_arg == "/Items"
+            assert params_arg["Ids"] == "139988"
