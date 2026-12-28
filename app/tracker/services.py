@@ -6,7 +6,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from django.conf import settings
-from django.db.models import Exists, OuterRef, Q
+from django.db import transaction
+from django.db.models import Count, Exists, OuterRef, Q
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
 
@@ -341,6 +342,94 @@ def sync_arr_instance(instance: ArrInstance, client: ArrClient | None = None) ->
             client.close()
 
 
+def merge_duplicate_media_items(dedup_window_minutes: int = 5) -> int:
+    """Merge duplicate MediaItem rows that share the same non-empty (kind, emby_item_id)."""
+    dup_groups = list(
+        MediaItem.objects.exclude(emby_item_id="")
+        .values("kind", "emby_item_id")
+        .annotate(count=Count("id"))
+        .filter(count__gt=1)
+    )
+    merged_count = 0
+    delta = timedelta(minutes=max(dedup_window_minutes, 0))
+
+    for group in dup_groups:
+        with transaction.atomic():
+            candidates = list(
+                MediaItem.objects.filter(
+                    kind=group["kind"],
+                    emby_item_id=group["emby_item_id"],
+                )
+                .annotate(link_count=Count("arr_links"))
+                .order_by("-link_count", "-year", "id")
+            )
+            if len(candidates) < 2:
+                continue
+            winner, losers = candidates[0], candidates[1:]
+            winner_has_links = winner.arr_links.exists()
+
+            for loser in losers:
+                # Move any ArrLibraryLinks not already present on the winner.
+                for link in loser.arr_links.all():
+                    link.media_item = winner
+                    link.save(update_fields=["media_item"])
+                    winner_has_links = True
+
+                # Merge episodes by (season_number, episode_number).
+                episode_map: dict[int, Episode] = {}
+                for loser_ep in loser.episodes.all():
+                    winner_ep = Episode.objects.filter(
+                        media_item=winner,
+                        season_number=loser_ep.season_number,
+                        episode_number=loser_ep.episode_number,
+                    ).first()
+                    if winner_ep is None:
+                        loser_ep.media_item = winner
+                        loser_ep.save(update_fields=["media_item"])
+                        episode_map[loser_ep.pk] = loser_ep
+                    else:
+                        changed_fields: list[str] = []
+                        if loser_ep.title and not winner_ep.title:
+                            winner_ep.title = loser_ep.title
+                            changed_fields.append("title")
+                        if loser_ep.emby_item_id and not winner_ep.emby_item_id:
+                            winner_ep.emby_item_id = loser_ep.emby_item_id
+                            changed_fields.append("emby_item_id")
+                        if loser_ep.air_date and not winner_ep.air_date:
+                            winner_ep.air_date = loser_ep.air_date
+                            changed_fields.append("air_date")
+                        if changed_fields:
+                            winner_ep.save(update_fields=changed_fields)
+                        episode_map[loser_ep.pk] = winner_ep
+
+                # Reassign WatchRecords, dropping duplicates already on winner within dedup window.
+                for rec in loser.watch_records.all():
+                    target_ep = episode_map.get(rec.episode_id) if rec.episode_id else None
+                    dup_qs = WatchRecord.objects.filter(
+                        user_id=rec.user_id,
+                        media_item=winner,
+                        watched_at__gte=rec.watched_at - delta,
+                        watched_at__lte=rec.watched_at + delta,
+                    )
+                    if target_ep is not None:
+                        is_dup = dup_qs.filter(episode=target_ep).exists()
+                    else:
+                        is_dup = dup_qs.filter(episode__isnull=True).exists()
+                    if is_dup:
+                        rec.delete()
+                    else:
+                        rec.media_item = winner
+                        rec.episode = target_ep
+                        rec.unmatched = not winner_has_links
+                        rec.save(update_fields=["media_item", "episode", "unmatched"])
+
+                loser.activity_logs.update(media_item=winner)
+                loser.delete()
+                merged_count += 1
+
+    return merged_count
+
+
 def relink_unmatched_records() -> int:
     """Re-evaluate unmatched WatchRecords once *arr libraries are synced."""
     has_link = ArrLibraryLink.objects.filter(media_item=OuterRef("media_item_id"))
@@ -597,7 +686,8 @@ def resolve_emby_item(
         season_num = raw_item.get("ParentIndexNumber")
         episode_num = raw_item.get("IndexNumber")
         series_data = client.get_series(series_id) if (client and series_id) else None
-        raw_series_ids = (series_data or {}).get("ProviderIds") or raw_item.get("ProviderIds")
+        # Do NOT fall back to the episode's own ProviderIds (they are episode IDs, not series IDs).
+        raw_series_ids = (series_data or {}).get("ProviderIds")
         ids = normalize_provider_ids(raw_series_ids)
         series_year = (series_data or {}).get("ProductionYear") or None
         series_overview = str((series_data or {}).get("Overview") or "")
@@ -822,10 +912,15 @@ def run_sync_all(triggered_by: str = "webui") -> SyncRun:
         else:
             summary["emby_skipped"] = "Emby URL or API key not configured."
 
-        # 3. Relink any previously unmatched watch records that now match *arr.
+        # 3. Merge duplicate MediaItems sharing the same Emby item ID (e.g. from prior 404 runs).
+        summary["merged_duplicates"] = merge_duplicate_media_items(
+            app_settings.dedup_window_minutes
+        )
+
+        # 4. Relink any previously unmatched watch records that now match *arr.
         summary["relinked_records"] = relink_unmatched_records()
 
-        # 4. Reconcile append-only managed tags across every matching *arr instance.
+        # 5. Reconcile append-only managed tags across every matching *arr instance.
         summary["tags_applied"] = reconcile_all_tags(app_settings)
 
         run.status = SyncRun.Status.COMPLETED

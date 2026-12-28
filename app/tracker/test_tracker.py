@@ -22,9 +22,11 @@ from tracker.models import (
 from tracker.services import (
     handle_emby_webhook,
     ingest_playback_reporting_backfill,
+    merge_duplicate_media_items,
     parse_episode_item_name,
     record_watch,
     relink_unmatched_records,
+    resolve_emby_item,
     sync_arr_instance,
 )
 
@@ -320,3 +322,97 @@ def test_emby_get_series_uses_ids_query_param():
             params_arg = mock_get.call_args.kwargs["params"]
             assert path_arg == "/Items"
             assert params_arg["Ids"] == "139988"
+
+
+@pytest.mark.django_db
+def test_resolve_episode_does_not_poison_series_with_episode_provider_ids():
+    fake_emby = MagicMock()
+    fake_emby.get_series.return_value = None  # simulate transient Emby failure
+    raw_episode = {
+        "Id": "ep-1",
+        "Type": "Episode",
+        "Name": "The End",
+        "SeriesId": "series-108034",
+        "SeriesName": "Fallout",
+        "ParentIndexNumber": 1,
+        "IndexNumber": 1,
+        "ProviderIds": {"Tvdb": "11296159", "Imdb": "tt35270590"},
+    }
+    media_item, ep, *_ = resolve_emby_item(fake_emby, raw_episode)
+    assert media_item is not None
+    assert media_item.tvdb_id == ""
+    assert media_item.imdb_id == ""
+    assert media_item.emby_item_id == "series-108034"
+    assert ep is not None and ep.season_number == 1 and ep.episode_number == 1
+
+
+@pytest.mark.django_db
+def test_merge_duplicate_media_items_merges_series_and_deduplicates_watches():
+    alice = EmbyUser.objects.create(emby_user_id="u1", username="Alice")
+    sonarr = ArrInstance.objects.create(
+        name="Sonarr", kind=ArrInstance.Kind.SONARR, url="http://sonarr:8989", api_key="k"
+    )
+    winner = MediaItem.objects.create(
+        kind=MediaItem.Kind.SERIES,
+        title="Fallout",
+        year=2024,
+        tvdb_id="416744",
+        emby_item_id="108034",
+    )
+    ArrLibraryLink.objects.create(arr_instance=sonarr, media_item=winner, external_id=10)
+    loser = MediaItem.objects.create(
+        kind=MediaItem.Kind.SERIES,
+        title="Fallout",
+        year=None,
+        tvdb_id="11296159",
+        emby_item_id="108034",
+    )
+    w_ep = Episode.objects.create(media_item=winner, season_number=1, episode_number=1)
+    l_ep1 = Episode.objects.create(
+        media_item=loser, season_number=1, episode_number=1, title="The End"
+    )
+    l_ep2 = Episode.objects.create(
+        media_item=loser, season_number=1, episode_number=2, title="The Target"
+    )
+    t0 = datetime(2026, 12, 1, 20, 0, tzinfo=UTC)
+    WatchRecord.objects.create(
+        user=alice,
+        media_item=winner,
+        episode=w_ep,
+        source=WatchRecord.Source.EMBY_API,
+        watched_at=t0,
+        item_kind=WatchRecord.ItemKind.EPISODE,
+        season_number=1,
+        episode_number=1,
+    )
+    WatchRecord.objects.create(
+        user=alice,
+        media_item=loser,
+        episode=l_ep1,
+        source=WatchRecord.Source.EMBY_API,
+        watched_at=t0 + timedelta(minutes=1),
+        item_kind=WatchRecord.ItemKind.EPISODE,
+        season_number=1,
+        episode_number=1,
+        unmatched=True,
+    )
+    WatchRecord.objects.create(
+        user=alice,
+        media_item=loser,
+        episode=l_ep2,
+        source=WatchRecord.Source.EMBY_API,
+        watched_at=t0 + timedelta(hours=1),
+        item_kind=WatchRecord.ItemKind.EPISODE,
+        season_number=1,
+        episode_number=2,
+        unmatched=True,
+    )
+
+    merged = merge_duplicate_media_items(dedup_window_minutes=5)
+    assert merged == 1
+    assert MediaItem.objects.filter(kind=MediaItem.Kind.SERIES).count() == 1
+    assert MediaItem.objects.get().pk == winner.pk
+    assert winner.episodes.count() == 2
+    assert Episode.objects.get(media_item=winner, episode_number=1).title == "The End"
+    assert winner.watch_records.count() == 2
+    assert winner.watch_records.filter(unmatched=True).count() == 0
