@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import threading
 from collections import defaultdict
 
@@ -16,11 +17,12 @@ from django.db import close_old_connections
 from django.db.models import Count, Q
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST
 
 from tracker.clients import ClientError, EmbyClient, build_arr_client
+from tracker.diagnostics import log_event
 from tracker.models import (
-    ActivityLog,
     AppSettings,
     ArrInstance,
     EmbyUser,
@@ -28,9 +30,12 @@ from tracker.models import (
     SyncRun,
     WatchRecord,
 )
-from tracker.services import run_sync_all, search_unmatched_media_filter
+from tracker.services import run_sync_all
 from tracker.sync_lock import sync_is_running
+from webui.activity import get_activity_page, recent_activity
 from webui.forms import AppSettingsForm, ArrInstanceForm, EmbyUserUpdateForm
+
+logger = logging.getLogger("webui")
 
 
 def _csv_safe(value: object) -> str:
@@ -44,7 +49,16 @@ def _run_sync_in_background(triggered_by: str) -> None:
     def _worker() -> None:
         close_old_connections()
         try:
-            run_sync_all(triggered_by=triggered_by)
+            run = run_sync_all(triggered_by=triggered_by)
+            if run is None:
+                log_event(
+                    logger, logging.DEBUG, "manual_sync_already_running", trigger=triggered_by
+                )
+        except Exception as exc:
+            log_event(
+                logger, logging.ERROR, "manual_sync_worker_failed",
+                error=exc, trigger=triggered_by,
+            )
         finally:
             close_old_connections()
 
@@ -114,7 +128,6 @@ def dashboard(request: HttpRequest) -> HttpResponse:
         watcher.bar_percent = round((watcher.total_watches / max_watches) * 100)
 
     recent_watches = WatchRecord.objects.select_related("user", "media_item", "episode")[:12]
-    recent_activity = ActivityLog.objects.select_related("user", "media_item", "arr_instance")[:10]
     latest_sync = SyncRun.objects.first()
 
     return render(
@@ -133,7 +146,7 @@ def dashboard(request: HttpRequest) -> HttpResponse:
             "arr_instances_total": arr_instances_total,
             "top_watchers": top_watchers,
             "recent_watches": recent_watches,
-            "recent_activity": recent_activity,
+            "recent_activity": recent_activity(),
             "latest_sync": latest_sync,
         },
     )
@@ -335,6 +348,17 @@ def user_update(request: HttpRequest, user_id: int) -> HttpResponse:
     return redirect("webui:users")
 
 
+def _search_unmatched_media_filter(queryset, query: str):
+    term = query.strip()
+    if not term:
+        return queryset
+    return queryset.filter(
+        Q(item_title__icontains=term)
+        | Q(user__username__icontains=term)
+        | Q(media_item__title__icontains=term)
+    )
+
+
 def _filtered_history_queryset(request: HttpRequest):
     qs = WatchRecord.objects.select_related("user", "media_item", "episode")
     q = request.GET.get("q", "").strip()
@@ -343,7 +367,7 @@ def _filtered_history_queryset(request: HttpRequest):
     unmatched = request.GET.get("unmatched", "").strip()
 
     if q:
-        qs = search_unmatched_media_filter(qs, q)
+        qs = _search_unmatched_media_filter(qs, q)
     if user_id.isdigit():
         qs = qs.filter(user_id=int(user_id))
     if source in dict(WatchRecord.Source.choices):
@@ -362,11 +386,13 @@ def history_view(request: HttpRequest) -> HttpResponse:
     if tab not in {"watches", "activity"}:
         tab = "watches"
 
-    watch_qs = _filtered_history_queryset(request)
-    activity_qs = ActivityLog.objects.select_related("user", "media_item", "arr_instance")
-
-    watch_page = Paginator(watch_qs, 50).get_page(request.GET.get("page"))
-    activity_page = Paginator(activity_qs, 50).get_page(request.GET.get("page"))
+    watch_page = activity_page = None
+    if tab == "watches":
+        watch_page = Paginator(_filtered_history_queryset(request), 50).get_page(
+            request.GET.get("page")
+        )
+    else:
+        activity_page = get_activity_page(request.GET.get("page"))
 
     return render(
         request,
@@ -376,7 +402,7 @@ def history_view(request: HttpRequest) -> HttpResponse:
             "tab": tab,
             "watch_page": watch_page,
             "activity_page": activity_page,
-            "users": EmbyUser.objects.order_by("username"),
+            "users": EmbyUser.objects.order_by("username") if tab == "watches" else [],
             "sources": WatchRecord.Source.choices,
             "q": request.GET.get("q", "").strip(),
             "selected_user": request.GET.get("user", "").strip(),
@@ -384,6 +410,20 @@ def history_view(request: HttpRequest) -> HttpResponse:
             "selected_unmatched": request.GET.get("unmatched", "").strip(),
             "query_string": request.GET.urlencode(),
         },
+    )
+
+
+@login_required
+@never_cache
+@require_GET
+def activity_log(request: HttpRequest) -> HttpResponse:
+    if request.GET.get("compact") == "1":
+        return render(
+            request, "webui/partials/recent_activity.html", {"recent_activity": recent_activity()}
+        )
+    return render(
+        request, "webui/partials/activity_log.html",
+        {"activity_page": get_activity_page(request.GET.get("page"))},
     )
 
 
@@ -524,9 +564,12 @@ def settings_view(request: HttpRequest) -> HttpResponse:
 @require_POST
 def trigger_sync(request: HttpRequest) -> HttpResponse:
     if sync_is_running():
+        log_event(logger, logging.DEBUG, "manual_sync_already_running")
         messages.info(request, "A Sync All run is already in progress.")
     else:
-        _run_sync_in_background(triggered_by=f"webui:{request.user.username}")
+        trigger = f"webui:{request.user.username}"
+        _run_sync_in_background(triggered_by=trigger)
+        log_event(logger, logging.INFO, "manual_sync_requested", trigger=trigger)
         messages.success(request, "Sync All started in the background.")
     next_url = request.POST.get("next") or "webui:settings"
     if next_url.startswith("/"):
@@ -535,6 +578,7 @@ def trigger_sync(request: HttpRequest) -> HttpResponse:
 
 
 @login_required
+@never_cache
 @require_GET
 def sync_status(request: HttpRequest) -> HttpResponse:
     latest = SyncRun.objects.first()
@@ -576,6 +620,7 @@ def test_emby(request: HttpRequest) -> HttpResponse:
             f"Connected to Emby: {info.get('ServerName', 'Emby')} v{info.get('Version', '?')}.",
         )
     except ClientError as exc:
+        log_event(logger, logging.WARNING, "emby_connection_test_failed", error=exc)
         messages.error(request, f"Emby connection failed: {exc}")
     return redirect("webui:settings")
 
@@ -624,5 +669,9 @@ def arr_instance_test(request: HttpRequest, instance_id: int) -> HttpResponse:
             f"Connected to {instance.name} v{info.get('version', '?')}.",
         )
     except ClientError as exc:
+        log_event(
+            logger, logging.WARNING, "arr_connection_test_failed", error=exc,
+            arr_instance=instance.name,
+        )
         messages.error(request, f"{instance.name} connection failed: {exc}")
     return redirect("webui:settings")

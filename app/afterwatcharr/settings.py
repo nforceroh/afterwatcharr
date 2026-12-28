@@ -113,6 +113,9 @@ LOGOUT_REDIRECT_URL = "webui:login"
 # Bootstrap webhook shared secret (required for /webhooks/emby/ requests).
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 HTTP_TIMEOUT_SECONDS = float(os.environ.get("HTTP_TIMEOUT_SECONDS", "30"))
+LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
+if LOG_LEVEL not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+    raise ValueError("LOG_LEVEL must be DEBUG, INFO, WARNING, ERROR, or CRITICAL.")
 AUTO_SYNC_ENABLED = env_bool("AUTO_SYNC_ENABLED", True)
 AUTO_SYNC_INTERVAL_SECONDS = int(os.environ.get("AUTO_SYNC_INTERVAL_SECONDS", "3600"))
 if AUTO_SYNC_INTERVAL_SECONDS < 60:
@@ -153,8 +156,8 @@ LOGGING = {
         "console": {"class": "logging.StreamHandler", "formatter": "simple"},
     },
     "loggers": {
-        "tracker": {"handlers": ["console"], "level": "INFO", "propagate": False},
-        "webui": {"handlers": ["console"], "level": "INFO", "propagate": False},
+        "tracker": {"handlers": ["console"], "level": LOG_LEVEL, "propagate": False},
+        "webui": {"handlers": ["console"], "level": LOG_LEVEL, "propagate": False},
         "django.request": {"handlers": ["console"], "level": "ERROR", "propagate": False},
     },
 }

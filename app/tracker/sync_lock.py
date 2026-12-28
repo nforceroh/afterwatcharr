@@ -8,6 +8,7 @@ from django.db import close_old_connections
 from django.db.models import Q
 from django.utils import timezone
 
+from tracker.diagnostics import log_event
 from tracker.models import SyncLock, SyncRun
 
 logger = logging.getLogger("tracker")
@@ -51,9 +52,13 @@ def sync_lock():
             while not stop.wait(HEARTBEAT_SECONDS):
                 try:
                     if not renew():
+                        log_event(logger, logging.WARNING, "sync_lease_lost")
                         return
-                except Exception:
-                    logger.exception("Could not renew sync lease")
+                except Exception as exc:
+                    log_event(
+                        logger, logging.WARNING, "sync_lease_renew_failed", error=exc,
+                        lease_seconds=LEASE_SECONDS,
+                    )
                 finally:
                     close_old_connections()
         finally:

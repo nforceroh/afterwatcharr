@@ -15,6 +15,7 @@ urlpatterns = [
     path("users/", views.users_list, name="users"),
     path("users/<int:user_id>/update/", views.user_update, name="user_update"),
     path("history/", views.history_view, name="history"),
+    path("history/activity/", views.activity_log, name="activity_log"),
     path("history/export/<str:fmt>/", views.export_history, name="export_history"),
     path("media/<int:media_id>/poster/", views.media_poster, name="media_poster"),
     path("settings/", views.settings_view, name="settings"),

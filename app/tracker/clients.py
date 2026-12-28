@@ -5,11 +5,23 @@ from typing import Any
 
 import httpx
 
+from tracker.diagnostics import http_status, log_http_failure
+
 logger = logging.getLogger("tracker")
 
 
 class ClientError(RuntimeError):
     """Raised when an Emby or *arr HTTP request fails."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _http_error(target: str, operation: str, error: httpx.HTTPError) -> ClientError:
+    status = http_status(error)
+    detail = f"HTTP {status}" if status is not None else type(error).__name__
+    return ClientError(f"{target} {operation} failed ({detail})", status_code=status)
 
 
 def extract_remote_poster(images: list[dict[str, Any]] | None) -> str:
@@ -54,7 +66,7 @@ class EmbyClient:
             response.raise_for_status()
             return response.json()
         except httpx.HTTPError as exc:
-            raise ClientError(f"Emby GET {path} failed: {exc}") from exc
+            raise _http_error("Emby", f"GET {path}", exc) from exc
 
     def _post(self, path: str, json_body: dict[str, Any]) -> Any:
         try:
@@ -62,7 +74,7 @@ class EmbyClient:
             response.raise_for_status()
             return response.json()
         except httpx.HTTPError as exc:
-            raise ClientError(f"Emby POST {path} failed: {exc}") from exc
+            raise _http_error("Emby", f"POST {path}", exc) from exc
 
     def ping(self) -> dict[str, Any]:
         return self._get("/System/Info")
@@ -86,15 +98,19 @@ class EmbyClient:
         try:
             response = self._client.get(f"/Users/{user_id}/Items/{item_id}", params=params)
             if response.status_code == 404:
-                logger.debug(
-                    "Emby item %s not found (likely deleted) for user %s", item_id, user_id
+                log_http_failure(
+                    logger, "Emby", "get_item", ClientError("Item not found", 404),
+                    item_id=item_id, user_id=user_id,
                 )
                 return None
             response.raise_for_status()
             data = response.json()
             return data if isinstance(data, dict) else None
         except httpx.HTTPError as exc:
-            logger.warning("Could not fetch Emby item %s for user %s: %s", item_id, user_id, exc)
+            log_http_failure(
+                logger, "Emby", "get_item", _http_error("Emby", "get_item", exc),
+                item_id=item_id, user_id=user_id,
+            )
             return None
 
     def get_item_by_id(self, item_id: str) -> dict[str, Any] | None:
@@ -103,8 +119,12 @@ class EmbyClient:
             items = data.get("Items", []) if isinstance(data, dict) else []
             if items and isinstance(items[0], dict):
                 return items[0]
+            log_http_failure(
+                logger, "Emby", "get_item_by_id", ClientError("Item not found", 404),
+                item_id=item_id,
+            )
         except ClientError as exc:
-            logger.warning("Could not fetch Emby item %s: %s", item_id, exc)
+            log_http_failure(logger, "Emby", "get_item_by_id", exc, item_id=item_id)
         return None
 
     def get_series(self, series_id: str) -> dict[str, Any] | None:
@@ -125,21 +145,12 @@ class EmbyClient:
             if items and isinstance(items[0], dict):
                 self._series_cache[series_id] = items[0]
                 return items[0]
+            log_http_failure(
+                logger, "Emby", "get_series", ClientError("Series not found", 404),
+                series_id=series_id,
+            )
         except ClientError as exc:
-            logger.warning("Could not fetch Emby series %s: %s", series_id, exc)
-        return None
-
-    def get_item_runtime_seconds(self, item_id: str) -> int | None:
-        if not item_id:
-            return None
-        try:
-            data = self._get("/Items", params={"Ids": item_id, "Fields": "RunTimeTicks"})
-            items = data.get("Items", []) if isinstance(data, dict) else []
-            ticks = items[0].get("RunTimeTicks") if (items and isinstance(items[0], dict)) else None
-            if ticks:
-                return int(ticks) // 10_000_000
-        except ClientError:
-            return None
+            log_http_failure(logger, "Emby", "get_series", exc, series_id=series_id)
         return None
 
     def get_playback_reporting_history(self) -> list[dict[str, Any]]:
@@ -172,15 +183,25 @@ class EmbyClient:
                 params={"maxWidth": 400, "quality": 85},
             )
             if response.status_code == 404:
+                log_http_failure(
+                    logger, "Emby", "fetch_poster", ClientError("Poster not found", 404),
+                    item_id=item_id,
+                )
                 return None
             response.raise_for_status()
             return response.content, response.headers.get("content-type", "image/jpeg")
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            log_http_failure(
+                logger, "Emby", "fetch_poster", _http_error("Emby", "fetch_poster", exc),
+                item_id=item_id,
+            )
             return None
 
 
 class ArrClient:
     """Shared v3 REST client for Radarr and Sonarr."""
+
+    target = "arr"
 
     def __init__(self, base_url: str, api_key: str, timeout: float = 30.0) -> None:
         self.base_url = base_url.rstrip("/")
@@ -213,7 +234,7 @@ class ArrClient:
             response.raise_for_status()
             return response.json() if response.content else None
         except httpx.HTTPError as exc:
-            raise ClientError(f"{method} {self.base_url}{path} failed: {exc}") from exc
+            raise _http_error(self.target, f"{method} {path}", exc) from exc
 
     def ping(self) -> dict[str, Any]:
         return self._request("GET", "/api/v3/system/status")
@@ -235,6 +256,8 @@ class ArrClient:
 
 
 class RadarrClient(ArrClient):
+    target = "Radarr"
+
     def list_movies(self) -> list[dict[str, Any]]:
         data = self._request("GET", "/api/v3/movie")
         return data if isinstance(data, list) else []
@@ -253,6 +276,8 @@ class RadarrClient(ArrClient):
 
 
 class SonarrClient(ArrClient):
+    target = "Sonarr"
+
     def list_series(self) -> list[dict[str, Any]]:
         data = self._request("GET", "/api/v3/series")
         return data if isinstance(data, list) else []

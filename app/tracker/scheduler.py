@@ -6,6 +6,8 @@ from django.conf import settings
 from django.db import close_old_connections
 from django.utils import timezone
 
+from tracker.diagnostics import log_event
+
 logger = logging.getLogger("tracker")
 _start_lock = threading.Lock()
 _started = False
@@ -36,8 +38,11 @@ def _loop() -> None:
         close_old_connections()
         try:
             run_scheduled_sync()
-        except Exception:
-            logger.exception("Automatic sync check failed")
+        except Exception as exc:
+            log_event(
+                logger, logging.ERROR, "scheduler_sync_check_failed", error=exc,
+                interval_seconds=settings.AUTO_SYNC_INTERVAL_SECONDS,
+            )
         finally:
             close_old_connections()
         if stop.wait(60):
@@ -47,6 +52,7 @@ def _loop() -> None:
 def start_scheduler() -> None:
     global _started
     if not settings.AUTO_SYNC_ENABLED:
+        log_event(logger, logging.DEBUG, "scheduler_disabled")
         return
     with _start_lock:
         if _started:
@@ -54,3 +60,7 @@ def start_scheduler() -> None:
         _started = True
     thread = threading.Thread(target=_loop, name="afterwatcharr-scheduler", daemon=True)
     thread.start()
+    log_event(
+        logger, logging.INFO, "scheduler_started",
+        interval_seconds=settings.AUTO_SYNC_INTERVAL_SECONDS,
+    )

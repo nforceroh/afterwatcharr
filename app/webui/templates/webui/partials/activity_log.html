@@ -1,0 +1,29 @@
+<div class="table-wrap">
+  {% if activity_page.object_list %}
+    <table>
+      <thead>
+        <tr><th>Time</th><th>Event</th><th>Message</th></tr>
+      </thead>
+      <tbody>
+        {% for log in activity_page %}
+          <tr>
+            <td class="help" style="white-space:nowrap;">{{ log.created_at|date:"Y-m-d H:i:s" }}</td>
+            <td>{% include "webui/partials/activity_event.html" with log=log %}</td>
+            <td>{{ log.message }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <div class="empty-state">No activity events yet.</div>
+  {% endif %}
+</div>
+{% if activity_page.paginator.num_pages > 1 %}
+  <div class="pagination">
+    <span>Page {{ activity_page.number }} of {{ activity_page.paginator.num_pages }}</span>
+    <div style="display:flex; gap:8px;">
+      {% if activity_page.has_previous %}<a class="btn btn-sm" href="?tab=activity&page={{ activity_page.previous_page_number }}">Previous</a>{% endif %}
+      {% if activity_page.has_next %}<a class="btn btn-sm" href="?tab=activity&page={{ activity_page.next_page_number }}">Next</a>{% endif %}
+    </div>
+  </div>
+{% endif %}

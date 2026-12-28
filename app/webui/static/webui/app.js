@@ -20,22 +20,68 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // Poll sync status while a Sync All run is active.
-  const syncBox = document.querySelector("[data-sync-status-url]");
-  if (syncBox && syncBox.dataset.syncRunning === "true") {
-    const url = syncBox.dataset.syncStatusUrl;
-    const interval = setInterval(async () => {
+  const startLiveRefresh = (url, content, button, status) => {
+    if (!url || !content || !button || !status) return;
+    let inFlight = false;
+    let timer;
+    const refresh = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      button.disabled = true;
       try {
-        const res = await fetch(url, { headers: { Accept: "text/html" } });
-        if (!res.ok) return;
+        const res = await fetch(url, {
+          headers: { Accept: "text/html" },
+          cache: "no-store",
+        });
+        if (!res.ok || res.redirected) throw new Error("Live update unavailable");
         const html = await res.text();
-        syncBox.innerHTML = html;
-        if (!html.includes('data-running="true"')) {
-          clearInterval(interval);
-        }
+        const scrollTarget = content.matches(".table-wrap")
+          ? content : content.querySelector(".table-wrap");
+        const scroll = scrollTarget?.scrollLeft ?? 0;
+        content.innerHTML = html;
+        const updatedScrollTarget = content.matches(".table-wrap")
+          ? content : content.querySelector(".table-wrap");
+        if (updatedScrollTarget) updatedScrollTarget.scrollLeft = scroll;
+        status.textContent = "Updates every 5 seconds";
       } catch (_err) {
-        clearInterval(interval);
+        status.textContent = "Refresh failed; retrying automatically.";
+      } finally {
+        button.disabled = false;
+        inFlight = false;
       }
-    }, 2500);
-  }
+    };
+    const schedule = () => {
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        if (!document.hidden) await refresh();
+        schedule();
+      }, 5000);
+    };
+    button.addEventListener("click", () => {
+      refresh();
+      schedule();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) refresh();
+      schedule();
+    });
+    schedule();
+  };
+
+  document.querySelectorAll("[data-activity-log-url]").forEach((box) => {
+    startLiveRefresh(
+      box.dataset.activityLogUrl,
+      box.querySelector("[data-activity-log-content]"),
+      box.querySelector("[data-activity-log-refresh]"),
+      box.querySelector("[data-activity-log-status]"),
+    );
+  });
+  document.querySelectorAll("[data-sync-status-url]").forEach((box) => {
+    startLiveRefresh(
+      box.dataset.syncStatusUrl,
+      box.querySelector("[data-sync-status-content]"),
+      box.querySelector("[data-sync-status-refresh]"),
+      box.querySelector("[data-sync-status-status]"),
+    );
+  });
 });

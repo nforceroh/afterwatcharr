@@ -25,6 +25,7 @@ from tracker.models import (
 from tracker.scheduler import run_scheduled_sync
 from tracker.services import (
     handle_emby_webhook,
+    ingest_emby_core_backfill,
     ingest_playback_reporting_backfill,
     merge_duplicate_media_items,
     parse_episode_item_name,
@@ -796,3 +797,84 @@ def test_sync_lease_releases_after_failure_and_blocks_concurrent_acquisition():
     assert lock.owner == "" and lock.expires_at is None
     with sync_lock() as acquired:
         assert acquired
+
+
+@pytest.mark.django_db
+def test_backfill_defers_tags_and_full_sync_relinks_and_tags_existing_watches():
+    user = EmbyUser.objects.create(emby_user_id="u1", username="Alice")
+    settings = AppSettings.load()
+    settings.emby_url = "http://emby:8096"
+    settings.emby_api_key = "key"
+    settings.playback_reporting_enabled = False
+    settings.save()
+    ArrInstance.objects.create(
+        name="Radarr", kind=ArrInstance.Kind.RADARR, url="http://radarr:7878", api_key="k"
+    )
+    emby = MagicMock(spec=EmbyClient)
+    emby.__enter__.return_value = emby
+    emby.list_users.return_value = []
+    emby.get_played_items.return_value = [{
+        "Id": "movie-1", "Type": "Movie", "Name": "New Movie",
+        "ProviderIds": {"Tmdb": "12345"}, "UserData": {"LastPlayedDate": "2026-12-01T20:00:00Z"},
+    }]
+    radarr = MagicMock(spec=RadarrClient)
+    radarr.list_tags.return_value = {}
+    radarr.list_movies.return_value = [
+        {"id": 5, "title": "New Movie", "tmdbId": 12345, "tags": []}
+    ]
+    radarr.ensure_tag.return_value = 7
+
+    assert ingest_emby_core_backfill(emby, settings)["records_created"] == 1
+    watch = WatchRecord.objects.get(user=user)
+    assert watch.unmatched
+    radarr.ensure_tag.assert_not_called()
+
+    with (
+        patch("tracker.services.EmbyClient", return_value=emby),
+        patch("tracker.services.build_arr_client", return_value=radarr),
+    ):
+        run = run_sync_all()
+
+    assert run is not None and run.status == SyncRun.Status.COMPLETED
+    assert run.summary["relinked_records"] == 1
+    assert run.summary["tags_applied"] == 1
+    watch.refresh_from_db()
+    assert not watch.unmatched
+    assert WatchRecord.objects.count() == 1
+    radarr.add_tag.assert_called_once_with(5, 7)
+
+
+@pytest.mark.django_db
+def test_duplicate_webhook_reconciles_existing_link_and_all_unmatched_watches():
+    alice = EmbyUser.objects.create(emby_user_id="alice", username="Alice")
+    bob = EmbyUser.objects.create(emby_user_id="bob", username="Bob")
+    movie = MediaItem.objects.create(
+        kind=MediaItem.Kind.MOVIE, title="New Movie", emby_item_id="movie-1", tmdb_id="12345"
+    )
+    timestamp = datetime(2026, 12, 1, 20, 0, tzinfo=UTC)
+    for user in (alice, bob):
+        record_watch(
+            user, source=WatchRecord.Source.WEBHOOK, watched_at=timestamp,
+            media_item=movie, item_kind=WatchRecord.ItemKind.MOVIE, apply_tags=False,
+        )
+    instance = ArrInstance.objects.create(
+        name="Radarr", kind=ArrInstance.Kind.RADARR, url="http://radarr:7878", api_key="k"
+    )
+    ArrLibraryLink.objects.create(arr_instance=instance, media_item=movie, external_id=5)
+    radarr = MagicMock(spec=RadarrClient)
+    radarr.ensure_tag.return_value = 7
+
+    with patch("tracker.services.build_arr_client", return_value=radarr):
+        result = handle_emby_webhook({
+            "Event": "item.markplayed", "Date": "2026-12-01T20:01:00Z",
+            "User": {"Id": "alice"}, "Item": {"Id": "movie-1", "Type": "Movie",
+            "Name": "New Movie", "ProviderIds": {"Tmdb": "12345"}},
+        })
+
+    assert result["status"] == "deduplicated"
+    assert WatchRecord.objects.count() == 2
+    assert not WatchRecord.objects.filter(unmatched=True).exists()
+    assert radarr.add_tag.call_count == 2
+    assert {call.args[0] for call in radarr.ensure_tag.call_args_list} == {
+        "watched-alice", "watched-bob"
+    }

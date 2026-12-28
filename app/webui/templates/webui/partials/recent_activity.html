@@ -1,0 +1,15 @@
+{% if recent_activity %}
+  <table>
+    <tbody>
+      {% for log in recent_activity %}
+        <tr>
+          <td style="width:130px;">{% include "webui/partials/activity_event.html" with log=log %}</td>
+          <td>{{ log.message }}</td>
+          <td class="help" style="white-space:nowrap;">{{ log.created_at|date:"Y-m-d H:i" }}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+{% else %}
+  <div class="empty-state">No activity logged yet.</div>
+{% endif %}

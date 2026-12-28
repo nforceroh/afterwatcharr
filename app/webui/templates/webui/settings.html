@@ -92,8 +92,14 @@
         </div>
       </div>
 
-      <div data-sync-status-url="{% url 'webui:sync_status' %}" data-sync-running="{% if latest_sync and latest_sync.status == 'running' %}true{% else %}false{% endif %}">
-        {% include "webui/partials/sync_status.html" with latest_sync=latest_sync %}
+      <div data-sync-status-url="{% url 'webui:sync_status' %}">
+        <div style="display:flex; gap:8px; align-items:center; margin-bottom:8px;">
+          <span class="help" data-sync-status-status aria-live="polite">Updates every 5 seconds</span>
+          <button type="button" class="btn btn-sm" data-sync-status-refresh>Refresh status</button>
+        </div>
+        <div data-sync-status-content>
+          {% include "webui/partials/sync_status.html" with latest_sync=latest_sync %}
+        </div>
       </div>
     </div>
   </section>

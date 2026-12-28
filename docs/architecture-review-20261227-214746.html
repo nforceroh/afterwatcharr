@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Architecture review for Afterwatcharr | 2026-12-27</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+    mermaid.initialize({ startOnLoad: true, theme: "neutral", securityLevel: "loose" });
+  </script>
+  <style>
+    .seam { border-top: 2px dashed #64748b; }
+    .deep { background: #0f172a; color: white; border: 3px solid #0f172a; }
+    .leak { color: #b91c1c; }
+    .diagram { min-height: 278px; }
+    .mermaid { margin: 0; }
+    .mermaid svg { max-width: 100%; height: auto; }
+  </style>
+</head>
+<body class="bg-stone-50 text-slate-900 font-sans">
+<main class="max-w-6xl mx-auto px-6 py-12 space-y-12">
+  <header class="space-y-5">
+    <div class="text-xs tracking-widest uppercase text-emerald-700">Architecture review · December 27, 2026</div>
+    <h1 class="text-4xl md:text-5xl font-serif">Afterwatcharr: where depth would pay off</h1>
+    <p class="text-sm text-slate-600">Scope: recent commits and the current activity-log worktree; domain: watch events, watch records, backfill, and managed tags.</p>
+    <div class="flex flex-wrap gap-x-6 gap-y-2 text-sm text-slate-600">
+      <span>▢ Solid box = module</span><span>┄ Dashed line = seam</span><span class="leak">→ Red = leakage</span><span>■ Dark box = deep module</span>
+    </div>
+  </header>
+
+  <section id="candidates" class="space-y-10">
+    <article id="watch-ingestion" class="rounded-xl border border-slate-200 bg-white p-6 md:p-8 space-y-5">
+      <div class="flex flex-wrap gap-3 items-center"><span class="rounded-full bg-emerald-100 text-emerald-900 px-3 py-1 text-xs font-bold">Strong</span><span class="text-xs uppercase tracking-wider text-slate-500">in-process</span></div>
+      <h2 class="text-2xl font-serif">Deepen watch-record ingestion; keep orchestration thin</h2>
+      <p class="font-mono text-sm text-slate-600">app/tracker/services.py:711–765, 895–923, 1014–1033, 1099–1104, 1152–1181, 1264–1305 · app/tracker/test_tracker.py:51–85, 146–208</p>
+      <div class="grid md:grid-cols-2 gap-4">
+        <div class="rounded-lg border border-slate-200 bg-stone-50 p-4 diagram">
+          <div class="text-xs uppercase tracking-wider mb-3">Before · coordination leaks</div>
+          <pre class="mermaid">flowchart TB
+  W[Watch event] --> R[record_watch]
+  B[Backfill / playback history] --> R
+  L[library.new] --> M[Link / retry tags]
+  R --> D[Deduplicate / match / tag]
+  B --> S[Full sync reconciliation]
+  D -.-> S
+  M -.-> S
+  classDef leak stroke:#dc2626,stroke-width:2px;
+  class S leak</pre>
+        </div>
+        <div class="rounded-lg border border-slate-200 bg-stone-50 p-4 diagram">
+          <div class="text-xs uppercase tracking-wider mb-3">After · one ingestion module</div>
+          <div class="flex justify-between mb-3 text-xs text-center gap-2"><div class="border border-slate-300 p-2 flex-1">Watch event</div><div class="border border-slate-300 p-2 flex-1">Backfill</div><div class="border border-slate-300 p-2 flex-1">library.new</div></div>
+          <div class="deep rounded-lg p-4 text-sm">Watch-record ingestion module<div class="seam mt-3 pt-3 text-xs text-slate-200">Resolve → deduplicate → match → reconcile</div></div>
+          <div class="border border-dashed border-slate-400 p-2 mt-3 text-xs text-center">Full sync remains orchestration; not a second owner of ingestion rules</div>
+        </div>
+      </div>
+      <p><strong>Problem:</strong> Webhooks and backfills resolve separately, callers decide whether to apply tags, and library.new independently repairs prior watches; duplicate events can also trigger matching and tagging.</p>
+      <p><strong>Solution:</strong> Deepen watch-record ingestion so matching, deduplication, unmatched state, and managed-tag reconciliation are owned consistently; keep transport and full-sync scheduling outside it. Keep backfill’s deferred tagging if intentional, but make that policy explicit inside the module.</p>
+      <ul class="list-disc pl-5 text-sm"><li><strong>Locality:</strong> matching and tagging decisions concentrate in one module.</li><li><strong>Leverage:</strong> every ingestion source shares the same behavior.</li><li><strong>Tests:</strong> assert that backfill-created unmatched records later relink and tag; duplicate watch events repair missing links and tags.</li></ul>
+      <div class="rounded bg-amber-50 text-amber-900 p-3 text-sm"><strong>ADR alignment:</strong> preserves ADR-0001 append-only watch records and managed tags and ADR-0002’s hybrid ingestion and deduplication.</div>
+    </article>
+
+    <article id="live-activity" class="rounded-xl border border-slate-200 bg-white p-6 md:p-8 space-y-5">
+      <div class="flex flex-wrap gap-3 items-center"><span class="rounded-full bg-amber-100 text-amber-900 px-3 py-1 text-xs font-bold">Worth exploring</span><span class="text-xs uppercase tracking-wider text-slate-500">in-process</span></div>
+      <h2 class="text-2xl font-serif">Deepen live activity refresh at the browser seam</h2>
+      <p class="font-mono text-sm text-slate-600">app/webui/static/webui/app.js:21–87 · app/webui/views.py:361–401 · app/webui/templates/webui/{history,dashboard,settings}.html</p>
+      <div class="grid md:grid-cols-2 gap-4">
+        <div class="rounded-lg border border-slate-200 bg-stone-50 p-4 diagram">
+          <div class="text-xs uppercase tracking-wider mb-3">Before · separate implementations</div>
+          <pre class="mermaid">flowchart TB
+  A[Settings: sync polling] --> B[2.5s interval]
+  B --> C[Stop on error]
+  D[Activity: live refresh] --> E[5s / visibility / manual]
+  E --> F[In-flight + retry + scroll]
+  G[History / dashboard] --> D
+  classDef leak stroke:#dc2626,stroke-width:2px;
+  class C leak</pre>
+        </div>
+        <div class="rounded-lg border border-slate-200 bg-stone-50 p-4 diagram">
+          <div class="text-xs uppercase tracking-wider mb-3">After · one browser seam</div>
+          <div class="deep rounded-lg p-4 text-center text-sm">Live refresh module
+            <div class="seam mt-3 pt-3 text-xs text-slate-200">Shared scheduling · in-flight protection · errors</div>
+          </div>
+          <div class="flex justify-between mt-5 text-xs text-center gap-2"><div class="border border-slate-300 p-2 flex-1">Activity log</div><div class="border border-slate-300 p-2 flex-1">Sync status</div><div class="border border-slate-300 p-2 flex-1">Dashboard</div></div>
+          <div class="text-center text-xs text-emerald-700 mt-3">One browser seam; independent presentation</div>
+        </div>
+      </div>
+      <p><strong>Problem:</strong> Activity refresh and sync status independently own polling, failure handling, and rendering; the sync poller stops on error and does not discover a newly started run.</p>
+      <p><strong>Solution:</strong> Consolidate scheduling and refresh lifecycle at one browser seam while leaving activity and sync presentation distinct; preserve manual refresh and visibility behavior.</p>
+      <ul class="list-disc pl-5 text-sm"><li><strong>Locality:</strong> polling failures and retries live together.</li><li><strong>Leverage:</strong> activity, dashboard, and sync status share behavior.</li><li><strong>Tests:</strong> browser tests cross the same seam for retries and overlapping requests.</li></ul>
+    </article>
+
+    <article id="activity-read" class="rounded-xl border border-slate-200 bg-white p-6 md:p-8 space-y-5">
+      <div class="flex flex-wrap gap-3 items-center"><span class="rounded-full bg-amber-100 text-amber-900 px-3 py-1 text-xs font-bold">Worth exploring</span><span class="text-xs uppercase tracking-wider text-slate-500">in-process</span></div>
+      <h2 class="text-2xl font-serif">Give activity-log reads a single locality</h2>
+      <p class="font-mono text-sm text-slate-600">app/webui/views.py:117–120, 361–401 · app/webui/templates/webui/partials/{activity_log,recent_activity,activity_event}.html</p>
+      <div class="grid md:grid-cols-2 gap-4">
+        <div class="rounded-lg border border-slate-200 bg-stone-50 p-4 diagram">
+          <div class="text-xs uppercase tracking-wider mb-3">Before · duplicate reads</div>
+          <div class="grid gap-2 text-xs"><div class="border p-2">Dashboard: ActivityLog + 3 joins, 10 rows</div><div class="border p-2">History: ActivityLog + 3 joins, 50 rows</div><div class="border p-2">Refresh: ActivityLog + 3 joins, compact/full</div><div class="border border-red-400 text-red-700 p-2">History builds both tab paginators; activity templates only read message / type / time</div></div>
+        </div>
+        <div class="rounded-lg border border-slate-200 bg-stone-50 p-4 diagram">
+          <div class="text-xs uppercase tracking-wider mb-3">After · read decisions concentrated</div>
+          <div class="deep rounded-lg p-4 text-sm">Activity-log read module<div class="seam mt-3 pt-3 text-xs text-slate-200">One query shape · compact/full pagination · ordering</div></div>
+          <div class="flex justify-between mt-5 text-xs text-center gap-2"><div class="border border-slate-300 p-2 flex-1">Dashboard</div><div class="border border-slate-300 p-2 flex-1">History</div><div class="border border-slate-300 p-2 flex-1">Refresh</div></div>
+        </div>
+      </div>
+      <p><strong>Problem:</strong> Three callers repeat the same activity query and unused joins; History also constructs both tab paginators regardless of which tab is displayed.</p>
+      <p><strong>Solution:</strong> Move activity read selection and paging behind a small module; retain the distinct compact and full templates and their existing ordering.</p>
+      <ul class="list-disc pl-5 text-sm"><li><strong>Locality:</strong> activity query shape changes once.</li><li><strong>Leverage:</strong> dashboard and both history routes share reads.</li><li><strong>Tests:</strong> query count, latest-first order, and pagination are observable.</li></ul>
+    </article>
+
+    <article id="cleanup" class="rounded-xl border border-slate-200 bg-white p-6 md:p-8 space-y-5">
+      <div class="flex flex-wrap gap-3 items-center"><span class="rounded-full bg-amber-100 text-amber-900 px-3 py-1 text-xs font-bold">Worth exploring</span><span class="text-xs uppercase tracking-wider text-slate-500">in-process</span></div>
+      <h2 class="text-2xl font-serif">Delete a dead Emby helper; relocate a live UI filter</h2>
+      <p class="font-mono text-sm text-slate-600">app/tracker/clients.py:132 · app/tracker/services.py:970–981, 1317 · app/webui/views.py:29, 347</p>
+      <div class="grid md:grid-cols-2 gap-4">
+        <div class="rounded-lg border border-slate-200 bg-stone-50 p-4 diagram">
+          <div class="text-xs uppercase tracking-wider mb-3">Before · misleading surface</div>
+          <div class="space-y-3 text-xs"><div class="border p-3">EmbyClient.get_item_runtime_seconds <span class="leak">→ no callers</span></div><div class="border p-3">Playback history → computes runtime inline</div><div class="border p-3">tracker.services.search_unmatched_media_filter <span class="leak">→ webui/views.py only</span></div></div>
+        </div>
+        <div class="rounded-lg border border-slate-200 bg-stone-50 p-4 diagram">
+          <div class="text-xs uppercase tracking-wider mb-3">After · deletion and ownership</div>
+          <div class="space-y-3 text-xs"><div class="deep rounded p-3">Playback history owns runtime calculation</div><div class="border border-emerald-500 p-3">Web UI history filter lives beside its caller</div><div class="border border-dashed border-slate-400 p-3">No public helper is added for a single caller</div></div>
+        </div>
+      </div>
+      <p><strong>Problem:</strong> The Emby runtime helper has no repository callers; playback history computes runtime inline. The unmatched-history filter is live, but its sole caller is in the web UI.</p>
+      <p><strong>Solution:</strong> Delete the dead runtime helper if it is not an intentional external extension point; move the live history filter beside its caller, not into another shallow module.</p>
+      <ul class="list-disc pl-5 text-sm"><li><strong>Locality:</strong> history filtering follows its caller.</li><li><strong>Depth:</strong> deletion removes a pass-through without moving behavior.</li><li><strong>Tests:</strong> keep playback threshold and history filtering exercised through callers.</li></ul>
+    </article>
+  </section>
+
+  <section id="top-recommendation" class="rounded-xl bg-slate-900 text-white p-7 md:p-9 space-y-3">
+    <div class="text-xs uppercase tracking-widest text-emerald-300">Top recommendation</div>
+    <h2 class="text-3xl font-serif"><a href="#watch-ingestion" class="underline decoration-emerald-300 underline-offset-4">Deepen the watch-record ingestion module first.</a></h2>
+    <p class="text-slate-200">It is the repeated hot spot across recent commits; concentrating ingestion decisions gives every source the same test seam and removes duplicated matching and tagging behavior.</p>
+  </section>
+</main>
+</body>
+</html>

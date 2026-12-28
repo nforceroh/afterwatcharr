@@ -1,7 +1,12 @@
+import logging
 import os
 
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand
+
+from tracker.diagnostics import log_event
+
+logger = logging.getLogger("tracker")
 
 
 class Command(BaseCommand):
@@ -17,4 +22,5 @@ class Command(BaseCommand):
         if user_model.objects.filter(username=username).exists():
             return
         user_model.objects.create_superuser(username=username, email=email, password=password)
+        log_event(logger, logging.INFO, "admin_bootstrapped")
         self.stdout.write(f"Bootstrapped admin user '{username}'.")

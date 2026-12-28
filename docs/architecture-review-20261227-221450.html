@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Afterwatcharr logging and module architecture review | 2026-12-27</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+    mermaid.initialize({ startOnLoad: true, theme: "neutral", securityLevel: "loose" });
+  </script>
+  <style>
+    .seam { border-top: 2px dashed #64748b; }
+    .deep { background: #0f172a; color: white; border: 3px solid #0f172a; }
+    .leak { color: #b91c1c; }
+    .diagram { min-height: 265px; }
+    .mermaid { margin: 0; }
+    .mermaid svg { max-width: 100%; height: auto; }
+  </style>
+</head>
+<body class="bg-stone-50 text-slate-900 font-sans">
+<main class="max-w-6xl mx-auto px-6 py-12 space-y-12">
+  <header class="space-y-5">
+    <div class="text-xs tracking-widest uppercase text-emerald-700">Architecture review · December 27, 2026</div>
+    <h1 class="text-4xl md:text-5xl font-serif">Logging across Afterwatcharr</h1>
+    <p class="text-sm text-slate-600">Scope: logging in all modules and worthwhile class/submodule consolidation; recent tracker and web UI changes.</p>
+    <div class="flex flex-wrap gap-x-6 gap-y-2 text-sm text-slate-600"><span>▢ Solid box = module</span><span>┄ Dashed line = seam</span><span class="leak">→ Red = leakage</span><span>■ Dark box = deep module</span></div>
+  </header>
+  <section id="candidates" class="space-y-10">
+    <article id="logging-policy" class="rounded-xl border border-slate-200 bg-white p-6 md:p-8 space-y-5">
+      <div class="flex gap-3 items-center"><span class="rounded-full bg-emerald-100 text-emerald-900 px-3 py-1 text-xs font-bold">Strong</span><span class="text-xs uppercase tracking-wider text-slate-500">in-process</span></div>
+      <h2 class="text-2xl font-serif">Consolidate operational logging policy</h2>
+      <p class="font-mono text-sm text-slate-600">app/tracker/services.py:960–964, 1053–1067, 1092–1093, 1139–1140 · app/tracker/scheduler.py · app/tracker/sync_lock.py · app/webui/views.py:44–54</p>
+      <div class="grid md:grid-cols-2 gap-4">
+        <div class="rounded-lg border border-slate-200 bg-stone-50 p-4 diagram"><div class="text-xs uppercase tracking-wider mb-3">Before · context leaks</div><pre class="mermaid">flowchart TB
+  A[Sync run / trigger] --> B[Per-instance failure]
+  A --> C[Global failure]
+  D[Scheduler] --> E[Check failed]
+  F[Lease] --> G[Renew failed]
+  B -.-> H[No run ID / trigger]
+  C -.-> H
+  classDef leak stroke:#dc2626,stroke-width:2px;
+  class H leak</pre></div>
+        <div class="rounded-lg border border-slate-200 bg-stone-50 p-4 diagram"><div class="text-xs uppercase tracking-wider mb-3">After · one diagnostic seam</div><div class="deep rounded p-4 text-sm">Operational logging module<div class="seam mt-3 pt-3 text-xs text-slate-200">Run ID · trigger · instance · event · consistent severity</div></div><div class="flex gap-2 mt-4 text-xs"><div class="border p-2 flex-1">Sync</div><div class="border p-2 flex-1">Scheduler</div><div class="border p-2 flex-1">Web UI</div></div></div>
+      </div>
+      <p><strong>Problem:</strong> Sync failures know the run ID and trigger but omit them; scheduler and lease failures have separate conventions, and plugin unavailability is only reflected in stats plus an INFO message.</p>
+      <p><strong>Solution:</strong> Consolidate operational logging policy into one module used across tracker and web UI; preserve separate sync, lease, and scheduler implementations and their existing responsibilities.</p>
+      <ul class="list-disc pl-5 text-sm"><li><strong>Locality:</strong> logging rules live together.</li><li><strong>Leverage:</strong> one convention across modules.</li><li><strong>Tests:</strong> assert context and severity without secrets.</li></ul>
+      <div class="rounded bg-amber-50 text-amber-900 p-3 text-sm"><strong>ADR alignment:</strong> preserves ADR-0002’s scheduler and database lease; do not merge scheduler and sync-lock modules merely because both log.</div>
+    </article>
+
+    <article id="client-diagnostics" class="rounded-xl border border-slate-200 bg-white p-6 md:p-8 space-y-5">
+      <div class="flex gap-3 items-center"><span class="rounded-full bg-amber-100 text-amber-900 px-3 py-1 text-xs font-bold">Worth exploring</span><span class="text-xs uppercase tracking-wider text-slate-500">ports &amp; adapters</span></div>
+      <h2 class="text-2xl font-serif">Consolidate HTTP diagnostics, not the client classes</h2>
+      <p class="font-mono text-sm text-slate-600">app/tracker/clients.py:84–98, 100–130, 155–167, 183–267</p>
+      <div class="grid md:grid-cols-2 gap-4">
+        <div class="rounded-lg border border-slate-200 bg-stone-50 p-4 diagram"><div class="text-xs uppercase tracking-wider mb-3">Before · inconsistent outcomes</div><div class="space-y-3 text-xs"><div class="border p-3">Emby user item: 404 debug; other failures warning</div><div class="border p-3">Emby item / series: warning then None</div><div class="border border-red-400 text-red-700 p-3">Poster: HTTP failures silently return None</div><div class="border p-3">Radarr / Sonarr: shared HTTP mechanics, distinct lookups and tagging</div></div></div>
+        <div class="rounded-lg border border-slate-200 bg-stone-50 p-4 diagram"><div class="text-xs uppercase tracking-wider mb-3">After · shared diagnostics at a real seam</div><div class="deep rounded p-4 text-sm">HTTP diagnostic implementation<div class="seam mt-3 pt-3 text-xs text-slate-200">Target · operation · status · safe redaction</div></div><div class="flex gap-2 mt-4 text-xs"><div class="border p-2 flex-1">Emby adapter</div><div class="border p-2 flex-1">Radarr adapter</div><div class="border p-2 flex-1">Sonarr adapter</div></div></div>
+      </div>
+      <p><strong>Problem:</strong> Expected absence and operational failures are not consistently distinguishable; poster HTTP failures are silent, and client-specific logging can diverge.</p>
+      <p><strong>Solution:</strong> Consolidate shared diagnostics behind a small seam while retaining distinct Emby, Radarr, and Sonarr implementations and their external behavior.</p>
+      <ul class="list-disc pl-5 text-sm"><li><strong>Locality:</strong> status and redaction rules live once.</li><li><strong>Leverage:</strong> three adapters share diagnostics.</li><li><strong>Tests:</strong> distinguish 404, timeout, and auth failure.</li></ul>
+    </article>
+
+    <article id="health-diagnostics" class="rounded-xl border border-slate-200 bg-white p-6 md:p-8 space-y-5">
+      <div class="flex gap-3 items-center"><span class="rounded-full bg-emerald-100 text-emerald-900 px-3 py-1 text-xs font-bold">Strong</span><span class="text-xs uppercase tracking-wider text-slate-500">in-process</span></div>
+      <h2 class="text-2xl font-serif">Make health-check failures observable</h2>
+      <p class="font-mono text-sm text-slate-600">app/tracker/views.py:29–64 · app/tracker/test_tracker.py</p>
+      <div class="grid md:grid-cols-2 gap-4">
+        <div class="rounded-lg border border-slate-200 bg-stone-50 p-4 diagram"><div class="text-xs uppercase tracking-wider mb-3">Before · symptom only</div><div class="space-y-3 text-xs"><div class="border p-3">Health check → database failure</div><div class="border border-red-400 text-red-700 p-3">503 response; exception swallowed</div><div class="border p-3">Webhook parse failure → 400; no diagnostics</div></div></div>
+        <div class="rounded-lg border border-slate-200 bg-stone-50 p-4 diagram"><div class="text-xs uppercase tracking-wider mb-3">After · observable failure</div><div class="deep rounded p-4 text-sm">Operational diagnostics<div class="seam mt-3 pt-3 text-xs text-slate-200">Health exception captured without leaking payloads</div></div><div class="border border-dashed border-slate-400 p-2 mt-4 text-xs">Webhook errors remain bounded and separate from health failures</div></div>
+      </div>
+      <p><strong>Problem:</strong> Database health failure returns 503 but emits no log; operators cannot distinguish configuration, connectivity, or database errors.</p>
+      <p><strong>Solution:</strong> Log health failures through the shared operational module with bounded context; keep malformed webhook input quiet or explicitly separate from operational failure.</p>
+      <ul class="list-disc pl-5 text-sm"><li><strong>Locality:</strong> failure capture stays at the health seam.</li><li><strong>Leverage:</strong> shared diagnostic policy applies.</li><li><strong>Tests:</strong> verify 503 and one safe diagnostic.</li></ul>
+    </article>
+
+    <article id="webui-diagnostics" class="rounded-xl border border-slate-200 bg-white p-6 md:p-8 space-y-5">
+      <div class="flex gap-3 items-center"><span class="rounded-full bg-amber-100 text-amber-900 px-3 py-1 text-xs font-bold">Worth exploring</span><span class="text-xs uppercase tracking-wider text-slate-500">in-process</span></div>
+      <h2 class="text-2xl font-serif">Give web UI diagnostics a durable home</h2>
+      <p class="font-mono text-sm text-slate-600">app/webui/views.py:44–54, 551–560, 592–608, 640–655 · app/webui/activity.py:1–16</p>
+      <div class="grid md:grid-cols-2 gap-4">
+        <div class="rounded-lg border border-slate-200 bg-stone-50 p-4 diagram"><div class="text-xs uppercase tracking-wider mb-3">Before · mixed output</div><pre class="mermaid">flowchart TB
+  A[Manual Sync All] --> B[Thread]
+  B --> C[Tracker run]
+  D[Test Emby / *arr] --> E[Flash message only]
+  F[Activity read module] --> G[ActivityLog rows]
+  classDef leak stroke:#dc2626,stroke-width:2px;
+  class E leak</pre></div>
+        <div class="rounded-lg border border-slate-200 bg-stone-50 p-4 diagram"><div class="text-xs uppercase tracking-wider mb-3">After · one diagnostic seam</div><div class="deep rounded p-4 text-sm">Operational diagnostics module<div class="seam mt-3 pt-3 text-xs text-slate-200">Web UI + tracker emit the same event vocabulary</div></div><div class="flex gap-2 mt-4 text-xs"><div class="border p-2 flex-1">Runtime logs</div><div class="border p-2 flex-1">Activity Log</div><div class="border p-2 flex-1">Flash messages</div></div></div>
+      </div>
+      <p><strong>Problem:</strong> Manual sync outcomes are not reported by the web UI worker if it fails before tracker execution; connection-test errors exist only as flash messages, with no web UI diagnostic log.</p>
+      <p><strong>Solution:</strong> Let the web UI use the same operational logging module as tracker, while keeping activity reads separate and keeping sensitive configuration out of logs.</p>
+      <ul class="list-disc pl-5 text-sm"><li><strong>Locality:</strong> diagnostics live at one seam.</li><li><strong>Leverage:</strong> the tracker and web UI share conventions.</li><li><strong>Tests:</strong> verify manual failures and redaction.</li></ul>
+    </article>
+  </section>
+  <section id="top-recommendation" class="rounded-xl bg-slate-900 text-white p-7 md:p-9 space-y-3"><div class="text-xs uppercase tracking-widest text-emerald-300">Top recommendation</div><h2 class="text-3xl font-serif"><a href="#logging-policy" class="underline decoration-emerald-300 underline-offset-4">Consolidate operational logging policy first.</a></h2><p class="text-slate-200">The same logging rules should govern tracker, clients, scheduler, and web UI; consolidation gives every module locality and one testable seam.</p></section>
+</main>
+</body>
+</html>

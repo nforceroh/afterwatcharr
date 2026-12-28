@@ -7,7 +7,7 @@ from typing import Any
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Count, Exists, OuterRef, Q
+from django.db.models import Count, Exists, OuterRef
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
 
@@ -20,6 +20,7 @@ from tracker.clients import (
     build_arr_client,
     extract_remote_poster,
 )
+from tracker.diagnostics import http_status, log_event
 from tracker.models import (
     ActivityLog,
     AppSettings,
@@ -363,21 +364,15 @@ def link_media_item_to_arr(media_item: MediaItem) -> int:
                     if link.media_item_id == media_item.pk:
                         linked_count += 1
                     else:
-                        logger.warning(
-                            "Could not link %s to %s: provider IDs match a different media item",
-                            media_item.title,
-                            instance.name,
+                        log_event(
+                            logger, logging.WARNING, "arr_media_link_conflict",
+                            media_item_id=media_item.pk, arr_instance=instance.name,
                         )
         except ClientError as exc:
-            logger.warning(
-                "Could not look up %s on %s: %s",
-                media_item.title,
-                instance.name,
-                exc,
+            log_event(
+                logger, logging.WARNING, "arr_media_lookup_failed", error=exc,
+                media_item_id=media_item.pk, arr_instance=instance.name,
             )
-    if linked_count:
-        relink_unmatched_records(media_item)
-        reconcile_media_watch_tags(media_item)
     return linked_count
 
 
@@ -621,12 +616,9 @@ def apply_managed_tags_for_media(
             )
             applied_count += 1
         except ClientError as exc:
-            logger.warning(
-                "Failed to apply tag %s on %s for %s: %s",
-                tag_label,
-                instance.name,
-                media_item.title,
-                exc,
+            log_event(
+                logger, logging.WARNING, "managed_tag_failed", error=exc,
+                tag=tag_label, arr_instance=instance.name, media_item_id=media_item.pk,
             )
             instance.last_error = str(exc)
             instance.save(update_fields=["last_error", "updated_at"])
@@ -677,12 +669,35 @@ def reconcile_all_tags(app_settings: AppSettings | None = None) -> int:
     return total_applied
 
 
-def reconcile_media_watch_tags(media_item: MediaItem) -> int:
+def reconcile_media_watch_tags(
+    media_item: MediaItem, app_settings: AppSettings | None = None
+) -> int:
     """Retry tags for existing watches when new *arr links become available."""
     users = EmbyUser.objects.filter(
         ignored=False, watch_records__media_item=media_item
     ).distinct()
-    return sum(apply_managed_tags_for_media(user, media_item) for user in users)
+    return sum(apply_managed_tags_for_media(user, media_item, app_settings) for user in users)
+
+
+def reconcile_watch_media(
+    media_item: MediaItem,
+    *,
+    link: bool = False,
+    apply_tags: bool = False,
+    user: EmbyUser | None = None,
+    app_settings: AppSettings | None = None,
+) -> int:
+    """Own matching and tag repair for an item across all ingestion entry points."""
+    linked = link_media_item_to_arr(media_item) if link else 0
+    if not media_item.arr_links.exists():
+        return linked
+    relinked = relink_unmatched_records(media_item)
+    if apply_tags:
+        if linked or relinked or user is None:
+            reconcile_media_watch_tags(media_item, app_settings)
+        else:
+            apply_managed_tags_for_media(user, media_item, app_settings)
+    return linked
 
 
 def record_watch(
@@ -700,14 +715,20 @@ def record_watch(
     play_duration_seconds: int | None = None,
     completion_percent: float | None = None,
     app_settings: AppSettings | None = None,
-    apply_tags: bool = True,
+    apply_tags: bool | None = None,
 ) -> WatchRecord | None:
     """Record an append-only watch event with deduplication and optional tagging."""
     if user.ignored:
         return None
     if app_settings is None:
         app_settings = AppSettings.load()
+    if apply_tags is None:
+        apply_tags = source == WatchRecord.Source.WEBHOOK
 
+    if media_item is not None:
+        reconcile_watch_media(
+            media_item, link=apply_tags, apply_tags=apply_tags, user=user, app_settings=app_settings
+        )
     if _is_duplicate_watch(
         user,
         media_item=media_item,
@@ -716,17 +737,10 @@ def record_watch(
         watched_at=watched_at,
         window_minutes=app_settings.dedup_window_minutes,
     ):
-        if apply_tags and media_item is not None:
-            link_media_item_to_arr(media_item)
-            if media_item.arr_links.exists():
-                relink_unmatched_records(media_item)
-                apply_managed_tags_for_media(user, media_item, app_settings)
         return None
 
     unmatched = True
     if media_item is not None:
-        if apply_tags:
-            link_media_item_to_arr(media_item)
         unmatched = not media_item.arr_links.exists()
 
     record = WatchRecord.objects.create(
@@ -919,7 +933,6 @@ def ingest_emby_core_backfill(
                 season_number=s_num,
                 episode_number=e_num,
                 app_settings=app_settings,
-                apply_tags=False,
             )
             if record is not None:
                 stats["records_created"] += 1
@@ -940,7 +953,10 @@ def ingest_playback_reporting_backfill(
     try:
         rows = client.get_playback_reporting_history()
     except ClientError as exc:
-        logger.info("Playback Reporting plugin unavailable or query failed: %s", exc)
+        log_event(
+            logger, logging.DEBUG if http_status(exc) == 404 else logging.WARNING,
+            "playback_reporting_backfill_unavailable", error=exc,
+        )
         stats["plugin_available"] = False
         stats["error"] = str(exc)
         return stats
@@ -1025,7 +1041,6 @@ def ingest_playback_reporting_backfill(
             play_duration_seconds=play_duration,
             completion_percent=completion_percent,
             app_settings=app_settings,
-            apply_tags=False,
         )
         if record is not None:
             stats["records_created"] += 1
@@ -1037,6 +1052,7 @@ def run_sync_all(triggered_by: str = "webui") -> SyncRun | None:
     """Run full backfill + *arr library sync + unmatched relink + append-only tag sync."""
     with sync_lock() as acquired:
         if not acquired:
+            log_event(logger, logging.DEBUG, "sync_already_running", trigger=triggered_by)
             return None
         stale = SyncRun.objects.filter(status=SyncRun.Status.RUNNING)
         for old in stale:
@@ -1044,12 +1060,17 @@ def run_sync_all(triggered_by: str = "webui") -> SyncRun | None:
             old.finished_at = timezone.now()
             old.error = "Sync interrupted; its process did not release the sync lease."
             old.save(update_fields=["status", "finished_at", "error"])
+            log_event(
+                logger, logging.WARNING, "sync_interrupted",
+                run_id=old.pk, trigger=old.triggered_by,
+            )
         return _run_sync_all(triggered_by)
 
 
 def _run_sync_all(triggered_by: str) -> SyncRun:
     app_settings = AppSettings.load()
     run = SyncRun.objects.create(status=SyncRun.Status.RUNNING, triggered_by=triggered_by)
+    log_event(logger, logging.INFO, "sync_started", run_id=run.pk, trigger=triggered_by)
     ActivityLog.objects.create(
         event_type=ActivityLog.EventType.SYNC_STARTED,
         message=f"Sync All started ({triggered_by}).",
@@ -1073,8 +1094,13 @@ def _run_sync_all(triggered_by: str) -> SyncRun:
                 summary["arr_instances_synced"] += 1
                 summary["arr_items_synced"] += count
             except Exception as exc:
-                logger.warning("Sync failed for %s: %s", instance.name, exc)
+                log_event(
+                    logger, logging.WARNING, "arr_sync_failed", error=exc,
+                    run_id=run.pk, trigger=triggered_by, arr_instance=instance.name,
+                )
                 summary["arr_errors"][instance.name] = str(exc)
+
+        summary["relinked_records"] = relink_unmatched_records()
 
         # 2. Sync Emby users + Core API + optional Playback Reporting backfill.
         if app_settings.emby_configured:
@@ -1098,7 +1124,7 @@ def _run_sync_all(triggered_by: str) -> SyncRun:
         )
 
         # 4. Relink any previously unmatched watch records that now match *arr.
-        summary["relinked_records"] = relink_unmatched_records()
+        summary["relinked_records"] += relink_unmatched_records()
 
         # 5. Reconcile append-only managed tags across every matching *arr instance.
         summary["tags_applied"] = reconcile_all_tags(app_settings)
@@ -1108,6 +1134,11 @@ def _run_sync_all(triggered_by: str) -> SyncRun:
         run.finished_at = timezone.now()
         run.save(update_fields=["status", "summary", "finished_at"])
 
+        log_event(
+            logger, logging.INFO, "sync_completed", run_id=run.pk, trigger=triggered_by,
+            arr_items=summary["arr_items_synced"], tags_applied=summary["tags_applied"],
+            arr_errors=len(summary["arr_errors"]),
+        )
         ActivityLog.objects.create(
             event_type=ActivityLog.EventType.SYNC_COMPLETED,
             message=(
@@ -1118,7 +1149,10 @@ def _run_sync_all(triggered_by: str) -> SyncRun:
         )
         return run
     except Exception as exc:
-        logger.exception("Sync All failed")
+        log_event(
+            logger, logging.ERROR, "sync_failed", error=exc,
+            run_id=run.pk, trigger=triggered_by,
+        )
         run.status = SyncRun.Status.FAILED
         run.error = str(exc)
         run.summary = summary
@@ -1160,9 +1194,9 @@ def handle_library_new(raw_item: dict[str, Any], app_settings: AppSettings) -> d
     if media_item is None:
         return {"status": "ignored", "reason": "unresolved_item"}
 
-    linked = link_media_item_to_arr(media_item)
-    if not linked and media_item.arr_links.exists():
-        reconcile_media_watch_tags(media_item)
+    linked = reconcile_watch_media(
+        media_item, link=True, apply_tags=True, app_settings=app_settings
+    )
 
     ActivityLog.objects.create(
         event_type=ActivityLog.EventType.MEDIA_ADDED,
@@ -1303,7 +1337,6 @@ def handle_emby_webhook(payload: dict[str, Any]) -> dict[str, Any]:
         play_duration_seconds=play_duration_seconds,
         completion_percent=completion_percent,
         app_settings=app_settings,
-        apply_tags=True,
     )
     if record is None:
         return {"status": "deduplicated"}
@@ -1312,15 +1345,3 @@ def handle_emby_webhook(payload: dict[str, Any]) -> dict[str, Any]:
         "watch_record_id": record.pk,
         "unmatched": record.unmatched,
     }
-
-
-def search_unmatched_media_filter(queryset, query: str):
-    """Shared search helper for views."""
-    term = query.strip()
-    if not term:
-        return queryset
-    return queryset.filter(
-        Q(item_title__icontains=term)
-        | Q(user__username__icontains=term)
-        | Q(media_item__title__icontains=term)
-    )

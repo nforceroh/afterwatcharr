@@ -31,17 +31,19 @@
   </div>
 </div>
 
-{% if latest_sync %}
-  <div class="panel">
+  <div class="panel" data-sync-status-url="{% url 'webui:sync_status' %}">
     <div class="panel-header">
       <h2 class="panel-title">Latest Sync</h2>
-      <a href="{% url 'webui:settings' %}" class="btn btn-sm">Details</a>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <span class="help" data-sync-status-status aria-live="polite">Updates every 5 seconds</span>
+        <button type="button" class="btn btn-sm" data-sync-status-refresh>Refresh status</button>
+        <a href="{% url 'webui:settings' %}" class="btn btn-sm">Details</a>
+      </div>
     </div>
-    <div class="panel-body">
+    <div class="panel-body" data-sync-status-content>
       {% include "webui/partials/sync_status.html" with latest_sync=latest_sync %}
     </div>
   </div>
-{% endif %}
 
 <div class="two-col">
   <section class="panel">
@@ -68,41 +70,17 @@
     </div>
   </section>
 
-  <section class="panel">
+  <section class="panel" data-activity-log-url="{% url 'webui:activity_log' %}?compact=1">
     <div class="panel-header">
       <h2 class="panel-title">Recent Activity</h2>
-      <a href="{% url 'webui:history' %}?tab=activity" class="btn btn-sm">Activity log</a>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <span class="help" data-activity-log-status aria-live="polite">Updates every 5 seconds</span>
+        <button type="button" class="btn btn-sm" data-activity-log-refresh>Refresh</button>
+        <a href="{% url 'webui:history' %}?tab=activity" class="btn btn-sm">Activity log</a>
+      </div>
     </div>
-    <div class="table-wrap">
-      {% if recent_activity %}
-        <table>
-          <tbody>
-            {% for log in recent_activity %}
-              <tr>
-                <td style="width:130px;">
-                  {% if log.event_type == 'tag_applied' %}
-                    <span class="pill pill-green">Tag applied</span>
-                  {% elif log.event_type == 'watch_recorded' %}
-                    <span class="pill pill-cyan">Watched</span>
-                  {% elif log.event_type == 'media_added' %}
-                    <span class="pill pill-green">Media added</span>
-                  {% elif log.event_type == 'mark_unplayed' %}
-                    <span class="pill pill-amber">Unplayed</span>
-                  {% elif log.event_type == 'sync_failed' %}
-                    <span class="pill pill-red">Sync failed</span>
-                  {% else %}
-                    <span class="pill">{{ log.get_event_type_display }}</span>
-                  {% endif %}
-                </td>
-                <td>{{ log.message }}</td>
-                <td class="help" style="white-space:nowrap;">{{ log.created_at|date:"Y-m-d H:i" }}</td>
-              </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-      {% else %}
-        <div class="empty-state">No activity logged yet.</div>
-      {% endif %}
+    <div class="table-wrap" data-activity-log-content>
+      {% include "webui/partials/recent_activity.html" with recent_activity=recent_activity %}
     </div>
   </section>
 </div>
