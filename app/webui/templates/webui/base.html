@@ -1,0 +1,76 @@
+{% load static %}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Afterwatcharr{% endblock %}</title>
+  <link rel="stylesheet" href="{% static 'webui/style.css' %}">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-mark">A</span>
+        <span>Afterwatcharr</span>
+      </div>
+      <ul class="nav-list">
+        <li class="nav-item">
+          <a href="{% url 'webui:dashboard' %}" class="{% if nav == 'dashboard' %}active{% endif %}">Dashboard</a>
+        </li>
+        <li class="nav-item">
+          <a href="{% url 'webui:movies' %}" class="{% if nav == 'movies' %}active{% endif %}">Movies</a>
+        </li>
+        <li class="nav-item">
+          <a href="{% url 'webui:series' %}" class="{% if nav == 'series' %}active{% endif %}">Series</a>
+        </li>
+        <li class="nav-item">
+          <a href="{% url 'webui:users' %}" class="{% if nav == 'users' %}active{% endif %}">Users</a>
+        </li>
+        <li class="nav-item">
+          <a href="{% url 'webui:history' %}" class="{% if nav == 'history' %}active{% endif %}">History</a>
+        </li>
+        <li class="nav-item">
+          <a href="{% url 'webui:settings' %}" class="{% if nav == 'settings' %}active{% endif %}">Settings</a>
+        </li>
+      </ul>
+      <div class="sidebar-footer">
+        <div>Signed in as <strong>{{ request.user.username }}</strong></div>
+        <form method="post" action="{% url 'webui:logout' %}">
+          {% csrf_token %}
+          <button type="submit" class="btn btn-sm" style="width:100%; justify-content:center;">Sign out</button>
+        </form>
+      </div>
+    </aside>
+
+    <div class="main-area">
+      <header class="topbar">
+        <div style="display:flex; align-items:center; gap:10px;">
+          <button type="button" class="btn btn-sm menu-btn" data-toggle-sidebar>Menu</button>
+          <h1 class="topbar-title">{% block heading %}Afterwatcharr{% endblock %}</h1>
+        </div>
+        <div class="topbar-actions">
+          {% block topbar_actions %}
+            <form method="post" action="{% url 'webui:trigger_sync' %}">
+              {% csrf_token %}
+              <input type="hidden" name="next" value="{{ request.get_full_path }}">
+              <button type="submit" class="btn btn-primary btn-sm">Sync All</button>
+            </form>
+          {% endblock %}
+        </div>
+      </header>
+
+      <main class="content">
+        {% if messages %}
+          <ul class="messages">
+            {% for message in messages %}
+              <li class="alert alert-{{ message.tags|default:'info' }}">{{ message }}</li>
+            {% endfor %}
+          </ul>
+        {% endif %}
+        {% block content %}{% endblock %}
+      </main>
+    </div>
+  </div>
+  <script src="{% static 'webui/app.js' %}"></script>
+</body>
+</html>

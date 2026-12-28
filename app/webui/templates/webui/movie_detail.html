@@ -1,0 +1,87 @@
+{% extends "webui/base.html" %}
+{% block title %}{{ movie.title }} · Afterwatcharr{% endblock %}
+{% block heading %}{{ movie.title }}{% if movie.year %} ({{ movie.year }}){% endif %}{% endblock %}
+
+{% block content %}
+<div class="panel">
+  <div class="panel-body">
+    <div class="detail-hero">
+      <div class="detail-poster">
+        {% if movie.poster_url %}
+          <img src="{{ movie.poster_url }}" alt="{{ movie.title }}">
+        {% elif movie.emby_item_id and app_settings.emby_configured %}
+          <img src="{% url 'webui:media_poster' movie.pk %}" alt="{{ movie.title }}">
+        {% else %}
+          <span>No poster</span>
+        {% endif %}
+      </div>
+      <div>
+        <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px;">
+          <span class="pill pill-amber">Movie</span>
+          {% if movie.tmdb_id %}<span class="pill">TMDb: {{ movie.tmdb_id }}</span>{% endif %}
+          {% if movie.imdb_id %}<span class="pill">IMDb: {{ movie.imdb_id }}</span>{% endif %}
+        </div>
+        <p style="margin-top:0; color:var(--text-muted);">{{ movie.overview|default:"No overview available." }}</p>
+        <div style="margin-top:14px;">
+          <div class="help" style="margin-bottom:6px;">Watched by</div>
+          {% for u in watchers %}
+            <span class="pill pill-green">{{ u.username }}</span>
+          {% empty %}
+            <span class="help">No tracked user has watched this movie yet.</span>
+          {% endfor %}
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<section class="panel">
+  <div class="panel-header"><h2 class="panel-title">Radarr Instances & Tags</h2></div>
+  <div class="table-wrap">
+    {% if movie.arr_links.all %}
+      <table>
+        <thead>
+          <tr><th>Instance</th><th>Path</th><th>Tags</th><th>Managed Tags Applied</th></tr>
+        </thead>
+        <tbody>
+          {% for link in movie.arr_links.all %}
+            <tr>
+              <td><strong>{{ link.arr_instance.name }}</strong></td>
+              <td class="help">{{ link.path|default:"—" }}</td>
+              <td>{% for t in link.current_tags %}<span class="pill pill-cyan">{{ t }}</span>{% empty %}—{% endfor %}</td>
+              <td>{% for t in link.applied_managed_tags %}<span class="pill pill-green">{{ t }}</span>{% empty %}—{% endfor %}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <div class="empty-state">Not linked to any Radarr instance (unmatched).</div>
+    {% endif %}
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-header"><h2 class="panel-title">Watch Records</h2></div>
+  <div class="table-wrap">
+    {% if watches %}
+      <table>
+        <thead>
+          <tr><th>User</th><th>Source</th><th>Watched At</th><th>Completion</th></tr>
+        </thead>
+        <tbody>
+          {% for rec in watches %}
+            <tr>
+              <td><strong>{{ rec.user.username }}</strong></td>
+              <td class="help">{{ rec.get_source_display }}</td>
+              <td class="help">{{ rec.watched_at|date:"Y-m-d H:i" }}</td>
+              <td class="help">{% if rec.completion_percent %}{{ rec.completion_percent }}%{% else %}—{% endif %}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <div class="empty-state">No watch records for this movie.</div>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

@@ -1,0 +1,249 @@
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import httpx
+
+logger = logging.getLogger("tracker")
+
+
+class ClientError(RuntimeError):
+    """Raised when an Emby or *arr HTTP request fails."""
+
+
+def extract_remote_poster(images: list[dict[str, Any]] | None) -> str:
+    if not images:
+        return ""
+    for image in images:
+        if str(image.get("coverType", "")).lower() == "poster":
+            return image.get("remoteUrl") or image.get("url") or ""
+    return ""
+
+
+class EmbyClient:
+    """Thin client for Emby's core REST API and optional Playback Reporting plugin."""
+
+    def __init__(self, base_url: str, api_key: str, timeout: float = 30.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self._client = httpx.Client(
+            base_url=self.base_url,
+            headers={"X-Emby-Token": self.api_key, "Accept": "application/json"},
+            timeout=timeout,
+        )
+        self._series_cache: dict[str, dict[str, Any]] = {}
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self) -> EmbyClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        try:
+            response = self._client.get(path, params=params)
+            response.raise_for_status()
+            return response.json()
+        except httpx.HTTPError as exc:
+            raise ClientError(f"Emby GET {path} failed: {exc}") from exc
+
+    def _post(self, path: str, json_body: dict[str, Any]) -> Any:
+        try:
+            response = self._client.post(path, json=json_body)
+            response.raise_for_status()
+            return response.json()
+        except httpx.HTTPError as exc:
+            raise ClientError(f"Emby POST {path} failed: {exc}") from exc
+
+    def ping(self) -> dict[str, Any]:
+        return self._get("/System/Info")
+
+    def list_users(self) -> list[dict[str, Any]]:
+        data = self._get("/Users")
+        return data if isinstance(data, list) else []
+
+    def get_played_items(self, user_id: str) -> list[dict[str, Any]]:
+        params = {
+            "IsPlayed": "true",
+            "Recursive": "true",
+            "IncludeItemTypes": "Movie,Episode",
+            "Fields": (
+                "ProviderIds,UserData,RunTimeTicks,SeriesId,SeriesName,"
+                "ParentIndexNumber,IndexNumber,PremiereDate,Overview,ProductionYear"
+            ),
+        }
+        data = self._get(f"/Users/{user_id}/Items", params=params)
+        return data.get("Items", []) if isinstance(data, dict) else []
+
+    def get_item(self, user_id: str, item_id: str) -> dict[str, Any] | None:
+        params = {
+            "Fields": (
+                "ProviderIds,UserData,RunTimeTicks,SeriesId,SeriesName,"
+                "ParentIndexNumber,IndexNumber,PremiereDate,Overview,ProductionYear"
+            ),
+        }
+        try:
+            data = self._get(f"/Users/{user_id}/Items/{item_id}", params=params)
+            return data if isinstance(data, dict) else None
+        except ClientError as exc:
+            logger.warning("Could not fetch Emby item %s for user %s: %s", item_id, user_id, exc)
+            return None
+
+    def get_series(self, series_id: str) -> dict[str, Any] | None:
+        if not series_id:
+            return None
+        if series_id in self._series_cache:
+            return self._series_cache[series_id]
+        try:
+            data = self._get(
+                f"/Items/{series_id}",
+                params={"Fields": "ProviderIds,Overview,PremiereDate,ProductionYear"},
+            )
+            if isinstance(data, dict):
+                self._series_cache[series_id] = data
+                return data
+        except ClientError as exc:
+            logger.warning("Could not fetch Emby series %s: %s", series_id, exc)
+        return None
+
+    def get_item_runtime_seconds(self, item_id: str) -> int | None:
+        if not item_id:
+            return None
+        try:
+            data = self._get(f"/Items/{item_id}", params={"Fields": "RunTimeTicks"})
+            ticks = data.get("RunTimeTicks") if isinstance(data, dict) else None
+            if ticks:
+                return int(ticks) // 10_000_000
+        except ClientError:
+            return None
+        return None
+
+    def get_playback_reporting_history(self) -> list[dict[str, Any]]:
+        """Query the Emby Playback Reporting plugin SQLite DB via its REST API."""
+        query = (
+            "SELECT DateCreated, UserId, ItemId, ItemType, ItemName, PlayDuration "
+            "FROM PlaybackActivity "
+            "WHERE ItemType IN ('Movie', 'Episode') "
+            "ORDER BY DateCreated ASC"
+        )
+        payload = self._post(
+            "/user_usage_stats/submit_custom_query",
+            {"CustomQueryString": query},
+        )
+        if not isinstance(payload, dict):
+            return []
+        # Playback Reporting plugin historically spells this key "colums".
+        columns = payload.get("colums") or payload.get("columns") or []
+        results = payload.get("results") or []
+        rows: list[dict[str, Any]] = []
+        for raw_row in results:
+            if isinstance(raw_row, (list, tuple)) and len(raw_row) == len(columns):
+                rows.append(dict(zip(columns, raw_row, strict=True)))
+        return rows
+
+    def fetch_poster(self, item_id: str) -> tuple[bytes, str] | None:
+        try:
+            response = self._client.get(
+                f"/Items/{item_id}/Images/Primary",
+                params={"maxWidth": 400, "quality": 85},
+            )
+            if response.status_code == 404:
+                return None
+            response.raise_for_status()
+            return response.content, response.headers.get("content-type", "image/jpeg")
+        except httpx.HTTPError:
+            return None
+
+
+class ArrClient:
+    """Shared v3 REST client for Radarr and Sonarr."""
+
+    def __init__(self, base_url: str, api_key: str, timeout: float = 30.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self._client = httpx.Client(
+            base_url=self.base_url,
+            headers={"X-Api-Key": self.api_key, "Accept": "application/json"},
+            timeout=timeout,
+        )
+        self._tag_cache: dict[str, int] | None = None
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self) -> ArrClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        json_body: dict[str, Any] | None = None,
+    ) -> Any:
+        try:
+            response = self._client.request(method, path, json=json_body)
+            response.raise_for_status()
+            return response.json() if response.content else None
+        except httpx.HTTPError as exc:
+            raise ClientError(f"{method} {self.base_url}{path} failed: {exc}") from exc
+
+    def ping(self) -> dict[str, Any]:
+        return self._request("GET", "/api/v3/system/status")
+
+    def list_tags(self) -> dict[int, str]:
+        data = self._request("GET", "/api/v3/tag") or []
+        return {int(tag["id"]): str(tag["label"]).lower() for tag in data}
+
+    def ensure_tag(self, label: str) -> int:
+        normalized = label.strip().lower()
+        if self._tag_cache is None:
+            self._tag_cache = {name: tid for tid, name in self.list_tags().items()}
+        if normalized in self._tag_cache:
+            return self._tag_cache[normalized]
+        created = self._request("POST", "/api/v3/tag", {"label": normalized})
+        tag_id = int(created["id"])
+        self._tag_cache[normalized] = tag_id
+        return tag_id
+
+
+class RadarrClient(ArrClient):
+    def list_movies(self) -> list[dict[str, Any]]:
+        data = self._request("GET", "/api/v3/movie")
+        return data if isinstance(data, list) else []
+
+    def add_tag(self, movie_id: int, tag_id: int) -> None:
+        """Atomically append a tag without modifying unrelated movie fields or tags."""
+        self._request(
+            "PUT",
+            "/api/v3/movie/editor",
+            {"movieIds": [movie_id], "tags": [tag_id], "applyTags": "add"},
+        )
+
+
+class SonarrClient(ArrClient):
+    def list_series(self) -> list[dict[str, Any]]:
+        data = self._request("GET", "/api/v3/series")
+        return data if isinstance(data, list) else []
+
+    def add_tag(self, series_id: int, tag_id: int) -> None:
+        """Atomically append a tag without modifying unrelated series fields or tags."""
+        self._request(
+            "PUT",
+            "/api/v3/series/editor",
+            {"seriesIds": [series_id], "tags": [tag_id], "applyTags": "add"},
+        )
+
+
+def build_arr_client(kind: str, base_url: str, api_key: str, timeout: float = 30.0) -> ArrClient:
+    if kind == "radarr":
+        return RadarrClient(base_url, api_key, timeout=timeout)
+    if kind == "sonarr":
+        return SonarrClient(base_url, api_key, timeout=timeout)
+    raise ValueError(f"Unsupported *arr instance kind: {kind}")

@@ -1,0 +1,100 @@
+{% extends "webui/base.html" %}
+{% block title %}{{ show.title }} · Afterwatcharr{% endblock %}
+{% block heading %}{{ show.title }}{% if show.year %} ({{ show.year }}){% endif %}{% endblock %}
+
+{% block content %}
+<div class="panel">
+  <div class="panel-body">
+    <div class="detail-hero">
+      <div class="detail-poster">
+        {% if show.poster_url %}
+          <img src="{{ show.poster_url }}" alt="{{ show.title }}">
+        {% elif show.emby_item_id and app_settings.emby_configured %}
+          <img src="{% url 'webui:media_poster' show.pk %}" alt="{{ show.title }}">
+        {% else %}
+          <span>No poster</span>
+        {% endif %}
+      </div>
+      <div>
+        <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px;">
+          <span class="pill pill-cyan">Series</span>
+          {% if show.tvdb_id %}<span class="pill">TVDb: {{ show.tvdb_id }}</span>{% endif %}
+          {% if show.tmdb_id %}<span class="pill">TMDb: {{ show.tmdb_id }}</span>{% endif %}
+          {% if show.imdb_id %}<span class="pill">IMDb: {{ show.imdb_id }}</span>{% endif %}
+          <span class="pill">{{ total_records }} watch records</span>
+        </div>
+        <p style="margin-top:0; color:var(--text-muted);">{{ show.overview|default:"No overview available." }}</p>
+        <div style="margin-top:14px;">
+          <div class="help" style="margin-bottom:6px;">Series watchers (tagged in Sonarr at ≥1 episode)</div>
+          {% for u in watchers %}
+            <span class="pill pill-green">{{ u.username }}</span>
+          {% empty %}
+            <span class="help">No tracked user has watched an episode yet.</span>
+          {% endfor %}
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<section class="panel">
+  <div class="panel-header"><h2 class="panel-title">Sonarr Instances & Tags</h2></div>
+  <div class="table-wrap">
+    {% if show.arr_links.all %}
+      <table>
+        <thead>
+          <tr><th>Instance</th><th>Path</th><th>Tags</th><th>Managed Tags Applied</th></tr>
+        </thead>
+        <tbody>
+          {% for link in show.arr_links.all %}
+            <tr>
+              <td><strong>{{ link.arr_instance.name }}</strong></td>
+              <td class="help">{{ link.path|default:"—" }}</td>
+              <td>{% for t in link.current_tags %}<span class="pill pill-cyan">{{ t }}</span>{% empty %}—{% endfor %}</td>
+              <td>{% for t in link.applied_managed_tags %}<span class="pill pill-green">{{ t }}</span>{% empty %}—{% endfor %}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <div class="empty-state">Not linked to any Sonarr instance (unmatched).</div>
+    {% endif %}
+  </div>
+</section>
+
+{% if seasons %}
+  {% for season in seasons %}
+    <section class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title">{% if season.number == 0 %}Specials{% else %}Season {{ season.number }}{% endif %}</h2>
+        <span class="help">{{ season.watched_count }} / {{ season.episodes|length }} tracked episodes watched</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th style="width:95px;">Episode</th><th>Title</th><th>Air Date</th><th>Watched By</th></tr>
+          </thead>
+          <tbody>
+            {% for ep in season.episodes %}
+              <tr>
+                <td><strong>{{ ep.code }}</strong></td>
+                <td>{{ ep.title|default:"—" }}</td>
+                <td class="help">{{ ep.air_date|default:"—" }}</td>
+                <td>
+                  {% for w in ep.watchers %}
+                    <span class="pill pill-green" title="{{ w.watched_at|date:'Y-m-d H:i' }}">{{ w.user.username }}</span>
+                  {% empty %}
+                    <span class="help">—</span>
+                  {% endfor %}
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  {% endfor %}
+{% else %}
+  <div class="panel"><div class="empty-state">No episode watch records yet for this series.</div></div>
+{% endif %}
+{% endblock %}

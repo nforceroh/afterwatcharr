@@ -1,0 +1,163 @@
+{% extends "webui/base.html" %}
+{% block title %}Dashboard · Afterwatcharr{% endblock %}
+{% block heading %}Dashboard{% endblock %}
+
+{% block content %}
+<div class="stat-grid">
+  <div class="stat-card stat-amber">
+    <div class="stat-label">Movies</div>
+    <div class="stat-value">{{ movie_total }}</div>
+    <div class="stat-sub">{{ watched_movies_count }} watched</div>
+  </div>
+  <div class="stat-card stat-cyan">
+    <div class="stat-label">Series</div>
+    <div class="stat-value">{{ series_total }}</div>
+    <div class="stat-sub">{{ watched_series_count }} watched</div>
+  </div>
+  <div class="stat-card stat-green">
+    <div class="stat-label">Watch Records</div>
+    <div class="stat-value">{{ watch_total }}</div>
+    <div class="stat-sub">across {{ tracked_users_total }} tracked users</div>
+  </div>
+  <div class="stat-card {% if unmatched_total %}stat-red{% endif %}">
+    <div class="stat-label">Unmatched</div>
+    <div class="stat-value">{{ unmatched_total }}</div>
+    <div class="stat-sub"><a href="{% url 'webui:history' %}?unmatched=1">Inspect unmatched</a></div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">*arr Instances</div>
+    <div class="stat-value">{{ arr_instances_total }}</div>
+    <div class="stat-sub"><a href="{% url 'webui:settings' %}">Manage connections</a></div>
+  </div>
+</div>
+
+{% if latest_sync %}
+  <div class="panel">
+    <div class="panel-header">
+      <h2 class="panel-title">Latest Sync</h2>
+      <a href="{% url 'webui:settings' %}" class="btn btn-sm">Details</a>
+    </div>
+    <div class="panel-body">
+      {% include "webui/partials/sync_status.html" with latest_sync=latest_sync %}
+    </div>
+  </div>
+{% endif %}
+
+<div class="two-col">
+  <section class="panel">
+    <div class="panel-header">
+      <h2 class="panel-title">Top Watchers</h2>
+      <a href="{% url 'webui:users' %}" class="btn btn-sm">All users</a>
+    </div>
+    <div class="panel-body">
+      {% if top_watchers %}
+        {% for user in top_watchers %}
+          <div class="watcher-row">
+            <div class="watcher-head">
+              <span><strong>{{ user.username }}</strong></span>
+              <span class="help">{{ user.movie_watches }} movies · {{ user.episode_watches }} eps ({{ user.total_watches }})</span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-fill" style="width: {{ user.bar_percent }}%;"></div>
+            </div>
+          </div>
+        {% endfor %}
+      {% else %}
+        <div class="empty-state">No tracked users yet. Configure Emby in Settings and run Sync All.</div>
+      {% endif %}
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-header">
+      <h2 class="panel-title">Recent Activity</h2>
+      <a href="{% url 'webui:history' %}?tab=activity" class="btn btn-sm">Activity log</a>
+    </div>
+    <div class="table-wrap">
+      {% if recent_activity %}
+        <table>
+          <tbody>
+            {% for log in recent_activity %}
+              <tr>
+                <td style="width:130px;">
+                  {% if log.event_type == 'tag_applied' %}
+                    <span class="pill pill-green">Tag applied</span>
+                  {% elif log.event_type == 'watch_recorded' %}
+                    <span class="pill pill-cyan">Watched</span>
+                  {% elif log.event_type == 'mark_unplayed' %}
+                    <span class="pill pill-amber">Unplayed</span>
+                  {% elif log.event_type == 'sync_failed' %}
+                    <span class="pill pill-red">Sync failed</span>
+                  {% else %}
+                    <span class="pill">{{ log.get_event_type_display }}</span>
+                  {% endif %}
+                </td>
+                <td>{{ log.message }}</td>
+                <td class="help" style="white-space:nowrap;">{{ log.created_at|date:"Y-m-d H:i" }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      {% else %}
+        <div class="empty-state">No activity logged yet.</div>
+      {% endif %}
+    </div>
+  </section>
+</div>
+
+<section class="panel">
+  <div class="panel-header">
+    <h2 class="panel-title">Recent Watches</h2>
+    <div style="display:flex; gap:8px;">
+      <a href="{% url 'webui:export_history' 'csv' %}" class="btn btn-sm">Export CSV</a>
+      <a href="{% url 'webui:history' %}" class="btn btn-sm">View all</a>
+    </div>
+  </div>
+  <div class="table-wrap">
+    {% if recent_watches %}
+      <table>
+        <thead>
+          <tr>
+            <th>User</th>
+            <th>Title</th>
+            <th>Type</th>
+            <th>Source</th>
+            <th>Status</th>
+            <th>Watched</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for rec in recent_watches %}
+            <tr>
+              <td><strong>{{ rec.user.username }}</strong></td>
+              <td>
+                {% if rec.media_item %}
+                  {% if rec.media_item.kind == 'movie' %}
+                    <a href="{% url 'webui:movie_detail' rec.media_item.pk %}">{{ rec.display_title }}</a>
+                  {% else %}
+                    <a href="{% url 'webui:series_detail' rec.media_item.pk %}">{{ rec.display_title }}</a>
+                  {% endif %}
+                {% else %}
+                  {{ rec.display_title }}
+                {% endif %}
+              </td>
+              <td><span class="pill {% if rec.item_kind == 'movie' %}pill-amber{% else %}pill-cyan{% endif %}">{{ rec.get_item_kind_display }}</span></td>
+              <td class="help">{{ rec.get_source_display }}</td>
+              <td>
+                {% if rec.unmatched %}
+                  <span class="pill pill-red">Unmatched</span>
+                {% else %}
+                  <span class="pill pill-green">Matched</span>
+                {% endif %}
+              </td>
+              <td class="help">{{ rec.watched_at|date:"Y-m-d H:i" }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <div class="empty-state">No watches recorded yet.</div>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

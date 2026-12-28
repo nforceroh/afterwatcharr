@@ -1,0 +1,145 @@
+{% extends "webui/base.html" %}
+{% block title %}History · Afterwatcharr{% endblock %}
+{% block heading %}History & Activity{% endblock %}
+
+{% block content %}
+<div class="tabs">
+  <a href="?tab=watches" class="tab {% if tab == 'watches' %}active{% endif %}">Watch Records</a>
+  <a href="?tab=activity" class="tab {% if tab == 'activity' %}active{% endif %}">Activity Log</a>
+</div>
+
+{% if tab == 'watches' %}
+  <form method="get" class="filter-bar">
+    <input type="hidden" name="tab" value="watches">
+    <input type="text" name="q" value="{{ q }}" placeholder="Search title or user...">
+    <select name="user">
+      <option value="">All users</option>
+      {% for u in users %}
+        <option value="{{ u.pk }}" {% if selected_user == u.pk|stringformat:"s" %}selected{% endif %}>{{ u.username }}</option>
+      {% endfor %}
+    </select>
+    <select name="source">
+      <option value="">All sources</option>
+      {% for value, label in sources %}
+        <option value="{{ value }}" {% if selected_source == value %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+    <select name="unmatched">
+      <option value="">Matched & unmatched</option>
+      <option value="0" {% if selected_unmatched == '0' %}selected{% endif %}>Matched only</option>
+      <option value="1" {% if selected_unmatched == '1' %}selected{% endif %}>Unmatched only</option>
+    </select>
+    <button type="submit" class="btn btn-primary btn-sm">Filter</button>
+    <a href="{% url 'webui:export_history' 'csv' %}?{{ query_string }}" class="btn btn-sm">CSV</a>
+    <a href="{% url 'webui:export_history' 'json' %}?{{ query_string }}" class="btn btn-sm">JSON</a>
+  </form>
+
+  <div class="panel">
+    <div class="table-wrap">
+      {% if watch_page.object_list %}
+        <table>
+          <thead>
+            <tr>
+              <th>Watched At</th>
+              <th>User</th>
+              <th>Title</th>
+              <th>Type</th>
+              <th>Source</th>
+              <th>Completion</th>
+              <th>Match</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for rec in watch_page %}
+              <tr>
+                <td class="help" style="white-space:nowrap;">{{ rec.watched_at|date:"Y-m-d H:i" }}</td>
+                <td><strong>{{ rec.user.username }}</strong></td>
+                <td>
+                  {% if rec.media_item %}
+                    {% if rec.media_item.kind == 'movie' %}
+                      <a href="{% url 'webui:movie_detail' rec.media_item.pk %}">{{ rec.display_title }}</a>
+                    {% else %}
+                      <a href="{% url 'webui:series_detail' rec.media_item.pk %}">{{ rec.display_title }}</a>
+                    {% endif %}
+                  {% else %}
+                    {{ rec.display_title }}
+                  {% endif %}
+                </td>
+                <td><span class="pill {% if rec.item_kind == 'movie' %}pill-amber{% else %}pill-cyan{% endif %}">{{ rec.get_item_kind_display }}</span></td>
+                <td class="help">{{ rec.get_source_display }}</td>
+                <td class="help">{% if rec.completion_percent %}{{ rec.completion_percent }}%{% else %}—{% endif %}</td>
+                <td>
+                  {% if rec.unmatched %}
+                    <span class="pill pill-red">Unmatched</span>
+                  {% else %}
+                    <span class="pill pill-green">Matched</span>
+                  {% endif %}
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      {% else %}
+        <div class="empty-state">No watch records found.</div>
+      {% endif %}
+    </div>
+    {% if watch_page.paginator.num_pages > 1 %}
+      <div class="pagination">
+        <span>Page {{ watch_page.number }} of {{ watch_page.paginator.num_pages }} ({{ watch_page.paginator.count }} records)</span>
+        <div style="display:flex; gap:8px;">
+          {% if watch_page.has_previous %}
+            <a class="btn btn-sm" href="?tab=watches&page={{ watch_page.previous_page_number }}&q={{ q }}&user={{ selected_user }}&source={{ selected_source }}&unmatched={{ selected_unmatched }}">Previous</a>
+          {% endif %}
+          {% if watch_page.has_next %}
+            <a class="btn btn-sm" href="?tab=watches&page={{ watch_page.next_page_number }}&q={{ q }}&user={{ selected_user }}&source={{ selected_source }}&unmatched={{ selected_unmatched }}">Next</a>
+          {% endif %}
+        </div>
+      </div>
+    {% endif %}
+  </div>
+{% else %}
+  <div class="panel">
+    <div class="table-wrap">
+      {% if activity_page.object_list %}
+        <table>
+          <thead>
+            <tr><th>Time</th><th>Event</th><th>Message</th></tr>
+          </thead>
+          <tbody>
+            {% for log in activity_page %}
+              <tr>
+                <td class="help" style="white-space:nowrap;">{{ log.created_at|date:"Y-m-d H:i:s" }}</td>
+                <td>
+                  {% if log.event_type == 'tag_applied' %}
+                    <span class="pill pill-green">Tag applied</span>
+                  {% elif log.event_type == 'watch_recorded' %}
+                    <span class="pill pill-cyan">Watched</span>
+                  {% elif log.event_type == 'mark_unplayed' %}
+                    <span class="pill pill-amber">Unplayed</span>
+                  {% elif log.event_type == 'sync_failed' %}
+                    <span class="pill pill-red">Sync failed</span>
+                  {% else %}
+                    <span class="pill">{{ log.get_event_type_display }}</span>
+                  {% endif %}
+                </td>
+                <td>{{ log.message }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      {% else %}
+        <div class="empty-state">No activity events yet.</div>
+      {% endif %}
+    </div>
+    {% if activity_page.paginator.num_pages > 1 %}
+      <div class="pagination">
+        <span>Page {{ activity_page.number }} of {{ activity_page.paginator.num_pages }}</span>
+        <div style="display:flex; gap:8px;">
+          {% if activity_page.has_previous %}<a class="btn btn-sm" href="?tab=activity&page={{ activity_page.previous_page_number }}">Previous</a>{% endif %}
+          {% if activity_page.has_next %}<a class="btn btn-sm" href="?tab=activity&page={{ activity_page.next_page_number }}">Next</a>{% endif %}
+        </div>
+      </div>
+    {% endif %}
+  </div>
+{% endif %}
+{% endblock %}

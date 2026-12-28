@@ -1,0 +1,35 @@
+{% load static %}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · Afterwatcharr</title>
+  <link rel="stylesheet" href="{% static 'webui/style.css' %}">
+</head>
+<body>
+  <div class="login-page">
+    <div class="login-card">
+      <div class="brand">
+        <span class="brand-mark">A</span>
+        <span>Afterwatcharr</span>
+      </div>
+      {% if form.errors %}
+        <div class="alert alert-error" style="margin-bottom:14px;">Invalid username or password.</div>
+      {% endif %}
+      <form method="post" style="display:grid; gap:14px;">
+        {% csrf_token %}
+        {% if next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
+        <div class="field">
+          <label for="id_username">Username</label>
+          <input type="text" name="username" id="id_username" required autofocus autocomplete="username">
+        </div>
+        <div class="field">
+          <label for="id_password">Password</label>
+          <input type="password" name="password" id="id_password" required autocomplete="current-password">
+        </div>
+        <button type="submit" class="btn btn-primary" style="justify-content:center; padding:9px 14px;">Sign in</button>
+      </form>
+    </div>
+  </div>
+</body>
+</html>

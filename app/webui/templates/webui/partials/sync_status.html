@@ -1,0 +1,26 @@
+{% if latest_sync %}
+  <div data-running="{% if latest_sync.status == 'running' %}true{% else %}false{% endif %}" style="display:flex; flex-wrap:wrap; align-items:center; gap:10px;">
+    {% if latest_sync.status == 'completed' %}
+      <span class="pill pill-green">Sync #{{ latest_sync.pk }} Completed</span>
+    {% elif latest_sync.status == 'running' %}
+      <span class="pill pill-cyan">Sync #{{ latest_sync.pk }} Running...</span>
+    {% else %}
+      <span class="pill pill-red">Sync #{{ latest_sync.pk }} Failed</span>
+    {% endif %}
+    <span class="help">
+      {{ latest_sync.started_at|date:"Y-m-d H:i:s" }}
+      {% if latest_sync.summary %}
+        · {{ latest_sync.summary.arr_items_synced|default:0 }} *arr items
+        · {{ latest_sync.summary.emby_users_synced|default:0 }} users
+        · {{ latest_sync.summary.core_api.records_created|default:0 }} API watches
+        · {{ latest_sync.summary.playback_reporting.records_created|default:0 }} PR watches
+        · {{ latest_sync.summary.tags_applied|default:0 }} tags applied
+      {% endif %}
+    </span>
+    {% if latest_sync.error %}
+      <span class="help" style="color:var(--red);">{{ latest_sync.error }}</span>
+    {% endif %}
+  </div>
+{% else %}
+  <span class="help">No sync has run yet.</span>
+{% endif %}

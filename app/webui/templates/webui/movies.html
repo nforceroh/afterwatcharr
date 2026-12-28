@@ -1,0 +1,127 @@
+{% extends "webui/base.html" %}
+{% block title %}Movies · Afterwatcharr{% endblock %}
+{% block heading %}Movies{% endblock %}
+
+{% block content %}
+<form method="get" class="filter-bar">
+  <input type="text" name="q" value="{{ q }}" placeholder="Search title, TMDb, IMDb...">
+  <select name="user">
+    <option value="">All users</option>
+    {% for u in users %}
+      <option value="{{ u.pk }}" {% if selected_user == u.pk|stringformat:"s" %}selected{% endif %}>{{ u.username }}</option>
+    {% endfor %}
+  </select>
+  <select name="status">
+    <option value="">Any watch status</option>
+    <option value="watched" {% if selected_status == 'watched' %}selected{% endif %}>Watched</option>
+    <option value="unwatched" {% if selected_status == 'unwatched' %}selected{% endif %}>Unwatched</option>
+  </select>
+  <select name="instance">
+    <option value="">All Radarr instances</option>
+    {% for inst in instances %}
+      <option value="{{ inst.pk }}" {% if selected_instance == inst.pk|stringformat:"s" %}selected{% endif %}>{{ inst.name }}</option>
+    {% endfor %}
+  </select>
+  <select name="view">
+    <option value="posters" {% if view_mode == 'posters' %}selected{% endif %}>Posters</option>
+    <option value="table" {% if view_mode == 'table' %}selected{% endif %}>Table</option>
+  </select>
+  <button type="submit" class="btn btn-primary btn-sm">Filter</button>
+  <a href="{% url 'webui:movies' %}" class="btn btn-sm">Reset</a>
+</form>
+
+{% if page_obj.object_list %}
+  {% if view_mode == 'posters' %}
+    <div class="poster-grid">
+      {% for movie in page_obj %}
+        <a href="{% url 'webui:movie_detail' movie.pk %}" class="poster-card">
+          <div class="poster-frame">
+            {% if movie.poster_url %}
+              <img src="{{ movie.poster_url }}" alt="{{ movie.title }}" loading="lazy">
+            {% elif movie.emby_item_id and app_settings.emby_configured %}
+              <img src="{% url 'webui:media_poster' movie.pk %}" alt="{{ movie.title }}" loading="lazy">
+            {% else %}
+              <span>{{ movie.title }}</span>
+            {% endif %}
+            {% if movie.watchers %}
+              <span class="poster-badge">{{ movie.watchers|length }}</span>
+            {% endif %}
+          </div>
+          <div class="poster-meta">
+            <div class="poster-title" title="{{ movie.title }}">{{ movie.title }}</div>
+            <div class="poster-sub">{{ movie.year|default:"—" }}</div>
+            {% if movie.watchers %}
+              <div class="poster-tags">
+                {% for u in movie.watchers|slice:":3" %}
+                  <span class="pill pill-amber">{{ u.username }}</span>
+                {% endfor %}
+              </div>
+            {% endif %}
+          </div>
+        </a>
+      {% endfor %}
+    </div>
+  {% else %}
+    <div class="panel">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Title</th>
+              <th>Year</th>
+              <th>Instances</th>
+              <th>Watched By</th>
+              <th>Tags</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for movie in page_obj %}
+              <tr>
+                <td><a href="{% url 'webui:movie_detail' movie.pk %}"><strong>{{ movie.title }}</strong></a></td>
+                <td>{{ movie.year|default:"—" }}</td>
+                <td>
+                  {% for link in movie.arr_links.all %}
+                    <span class="pill">{{ link.arr_instance.name }}</span>
+                  {% empty %}
+                    <span class="pill pill-red">Unmatched</span>
+                  {% endfor %}
+                </td>
+                <td>
+                  {% for u in movie.watchers %}
+                    <span class="pill pill-amber">{{ u.username }}</span>
+                  {% empty %}
+                    <span class="help">—</span>
+                  {% endfor %}
+                </td>
+                <td>
+                  {% for tag in movie.all_tags %}
+                    <span class="pill pill-cyan">{{ tag }}</span>
+                  {% empty %}
+                    <span class="help">—</span>
+                  {% endfor %}
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  {% endif %}
+
+  {% if page_obj.paginator.num_pages > 1 %}
+    <div class="pagination">
+      <span>Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }} ({{ page_obj.paginator.count }} movies)</span>
+      <div style="display:flex; gap:8px;">
+        {% if page_obj.has_previous %}
+          <a class="btn btn-sm" href="?page={{ page_obj.previous_page_number }}&q={{ q }}&user={{ selected_user }}&status={{ selected_status }}&instance={{ selected_instance }}&view={{ view_mode }}">Previous</a>
+        {% endif %}
+        {% if page_obj.has_next %}
+          <a class="btn btn-sm" href="?page={{ page_obj.next_page_number }}&q={{ q }}&user={{ selected_user }}&status={{ selected_status }}&instance={{ selected_instance }}&view={{ view_mode }}">Next</a>
+        {% endif %}
+      </div>
+    </div>
+  {% endif %}
+{% else %}
+  <div class="panel"><div class="empty-state">No movies match the current filter.</div></div>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "afterwatcharr"
+version = "0.1.0"
+description = "Track Emby watch activity, tag Radarr/Sonarr media, and report who watched what"
+requires-python = ">=3.13"
+dependencies = [
+    "Django>=5.2,<6.2",
+    "gunicorn>=23,<24",
+    "httpx>=0.28,<1",
+    "whitenoise>=6.9,<7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.4,<10",
+    "pytest-django>=4.11,<5",
+    "ruff>=0.14,<1",
+]
+mariadb = [
+    "mysqlclient>=2.2,<3",
+]
+postgres = [
+    "psycopg[binary]>=3.2,<4",
+]
+
+[tool.setuptools]
+package-dir = {"" = "app"}
+
+[tool.setuptools.packages.find]
+where = ["app"]
+include = ["afterwatcharr*", "tracker*", "webui*"]
+
+[tool.setuptools.package-data]
+webui = ["templates/webui/*.html", "templates/webui/partials/*.html", "static/webui/*"]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "afterwatcharr.settings"
+pythonpath = ["app"]
+python_files = ["test_*.py"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+extend-exclude = ["**/migrations/*.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "DJ"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["afterwatcharr", "tracker", "webui"]

@@ -1,0 +1,58 @@
+{% extends "webui/base.html" %}
+{% block title %}Users · Afterwatcharr{% endblock %}
+{% block heading %}Emby Users{% endblock %}
+
+{% block content %}
+<div class="panel">
+  <div class="panel-header">
+    <h2 class="panel-title">Tracked & Ignored Users</h2>
+    <span class="help">Tag prefix: <code>{{ app_settings.tag_prefix|default:"(none)" }}</code></span>
+  </div>
+  <div class="table-wrap">
+    {% if users %}
+      <table>
+        <thead>
+          <tr>
+            <th>User</th>
+            <th>Emby ID</th>
+            <th>Watches</th>
+            <th>Managed Tag</th>
+            <th>Tag Slug Override & Ignorelist</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for user in users %}
+            <tr>
+              <td>
+                <strong>{{ user.username }}</strong>
+                {% if user.ignored %}<span class="pill pill-red">Ignored</span>{% endif %}
+                {% if user.last_seen_at %}<div class="help">Last seen {{ user.last_seen_at|date:"Y-m-d H:i" }}</div>{% endif %}
+              </td>
+              <td class="help" style="font-family:monospace; font-size:11px;">{{ user.emby_user_id }}</td>
+              <td>
+                <span class="pill pill-amber">{{ user.movie_watches }}M</span>
+                <span class="pill pill-cyan">{{ user.episode_watches }}E</span>
+                <span class="help">({{ user.total_watches }})</span>
+              </td>
+              <td><span class="pill pill-green">{{ user.tag_preview }}</span></td>
+              <td>
+                <form method="post" action="{% url 'webui:user_update' user.pk %}" style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+                  {% csrf_token %}
+                  <input type="text" name="tag_slug_override" value="{{ user.tag_slug_override }}" placeholder="auto" style="width:140px;">
+                  <label class="help" style="display:flex; align-items:center; gap:5px;">
+                    <input type="checkbox" name="ignored" {% if user.ignored %}checked{% endif %}>
+                    Ignore
+                  </label>
+                  <button type="submit" class="btn btn-sm">Save</button>
+                </form>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <div class="empty-state">No Emby users synced yet. Configure Emby in Settings and run Sync All.</div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

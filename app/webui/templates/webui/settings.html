@@ -1,0 +1,193 @@
+{% extends "webui/base.html" %}
+{% block title %}Settings · Afterwatcharr{% endblock %}
+{% block heading %}Settings & Status{% endblock %}
+
+{% block content %}
+<div class="two-col">
+  <section class="panel">
+    <div class="panel-header">
+      <h2 class="panel-title">Emby & Tagging Configuration</h2>
+      <form method="post" action="{% url 'webui:test_emby' %}">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-sm">Test Emby</button>
+      </form>
+    </div>
+    <div class="panel-body">
+      <form method="post" style="display:grid; gap:14px;">
+        {% csrf_token %}
+        <div class="field">
+          <label for="{{ form.emby_url.id_for_label }}">Emby URL</label>
+          {{ form.emby_url }}
+        </div>
+        <div class="field">
+          <label for="{{ form.emby_api_key.id_for_label }}">
+            Emby API key
+            {% if app_settings.emby_api_key %}<span class="pill pill-green">Stored</span>{% else %}<span class="pill pill-red">Not set</span>{% endif %}
+          </label>
+          {{ form.emby_api_key }}
+          <label class="help" style="display:flex; align-items:center; gap:6px;">
+            {{ form.clear_emby_api_key }} Clear stored key
+          </label>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="{{ form.tag_prefix.id_for_label }}">Managed tag prefix</label>
+            {{ form.tag_prefix }}
+          </div>
+          <div class="field">
+            <label for="{{ form.completion_threshold_percent.id_for_label }}">Completion threshold (%)</label>
+            {{ form.completion_threshold_percent }}
+          </div>
+          <div class="field">
+            <label for="{{ form.dedup_window_minutes.id_for_label }}">Dedup window (minutes)</label>
+            {{ form.dedup_window_minutes }}
+          </div>
+        </div>
+        <label class="help" style="display:flex; align-items:center; gap:8px;">
+          {{ form.playback_reporting_enabled }} Import historical plays from Playback Reporting plugin
+        </label>
+        <div>
+          <button type="submit" class="btn btn-primary">Save settings</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-header">
+      <h2 class="panel-title">Emby Webhook & Sync All</h2>
+      <form method="post" action="{% url 'webui:trigger_sync' %}">
+        {% csrf_token %}
+        <input type="hidden" name="next" value="{% url 'webui:settings' %}">
+        <button type="submit" class="btn btn-primary btn-sm">Sync All</button>
+      </form>
+    </div>
+    <div class="panel-body" style="display:grid; gap:14px;">
+      <div>
+        <div class="help" style="margin-bottom:6px;">
+          Webhook endpoint
+          {% if webhook_secret_configured %}
+            <span class="pill pill-green">WEBHOOK_SECRET set</span>
+          {% else %}
+            <span class="pill pill-red">WEBHOOK_SECRET missing</span>
+          {% endif %}
+        </div>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <div class="code-box" id="webhook-url" style="flex:1;">{{ webhook_url }}?token=&lt;WEBHOOK_SECRET&gt;</div>
+          <button type="button" class="btn btn-sm" data-copy-target="webhook-url">Copy</button>
+        </div>
+        <div class="help" style="margin-top:6px;">
+          Enable <code>playback.stop</code>, <code>item.markplayed</code>, and <code>item.markunplayed</code> in Emby Webhooks.
+          Secret is accepted via <code>?token=...</code> query param, <code>X-Afterwatcharr-Token</code> header, or <code>Authorization: Bearer ...</code>.
+        </div>
+      </div>
+
+      <div data-sync-status-url="{% url 'webui:sync_status' %}" data-sync-running="{% if latest_sync and latest_sync.status == 'running' %}true{% else %}false{% endif %}">
+        {% include "webui/partials/sync_status.html" with latest_sync=latest_sync %}
+      </div>
+    </div>
+  </section>
+</div>
+
+<section class="panel">
+  <div class="panel-header"><h2 class="panel-title">Radarr & Sonarr Instances</h2></div>
+  <div class="table-wrap">
+    {% if instances %}
+      <table>
+        <thead>
+          <tr><th>Name</th><th>Type</th><th>URL</th><th>Synced Items</th><th>Last Sync</th><th>Actions</th></tr>
+        </thead>
+        <tbody>
+          {% for inst in instances %}
+            <tr>
+              <td>
+                <strong>{{ inst.name }}</strong>
+                {% if not inst.enabled %}<span class="pill">Disabled</span>{% endif %}
+                {% if inst.last_error %}<div class="help" style="color:var(--red);">{{ inst.last_error|truncatechars:90 }}</div>{% endif %}
+              </td>
+              <td><span class="pill {% if inst.kind == 'radarr' %}pill-amber{% else %}pill-cyan{% endif %}">{{ inst.get_kind_display }}</span></td>
+              <td class="help">{{ inst.url }}</td>
+              <td>{{ inst.link_count }}</td>
+              <td class="help">{{ inst.last_synced_at|date:"Y-m-d H:i"|default:"Never" }}</td>
+              <td>
+                <div style="display:flex; gap:6px;">
+                  <form method="post" action="{% url 'webui:arr_test' inst.pk %}">
+                    {% csrf_token %}
+                    <button type="submit" class="btn btn-sm">Test</button>
+                  </form>
+                  <form method="post" action="{% url 'webui:arr_delete' inst.pk %}" onsubmit="return confirm('Remove {{ inst.name }}?');">
+                    {% csrf_token %}
+                    <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+                  </form>
+                </div>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <div class="empty-state">No *arr instances configured yet. Add Radarr and/or Sonarr below.</div>
+    {% endif %}
+  </div>
+  <div class="panel-body" style="border-top:1px solid var(--border);">
+    <h3 style="margin:0 0 12px; font-size:13px; color:var(--text-muted);">Add *arr Instance</h3>
+    <form method="post" action="{% url 'webui:arr_add' %}" class="form-grid" style="align-items:end;">
+      {% csrf_token %}
+      <div class="field">
+        <label for="arr_name">Name</label>
+        <input type="text" id="arr_name" name="name" placeholder="Radarr 4K" required>
+      </div>
+      <div class="field">
+        <label for="arr_kind">Type</label>
+        <select id="arr_kind" name="kind">
+          <option value="radarr">Radarr</option>
+          <option value="sonarr">Sonarr</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="arr_url">URL</label>
+        <input type="url" id="arr_url" name="url" placeholder="http://radarr:7878" required>
+      </div>
+      <div class="field">
+        <label for="arr_key">API Key</label>
+        <input type="password" id="arr_key" name="api_key" placeholder="API key" required autocomplete="off">
+      </div>
+      <div class="field" style="flex-direction:row; align-items:center; gap:12px;">
+        <label style="display:flex; align-items:center; gap:6px; margin:0;">
+          <input type="checkbox" name="enabled" checked> Enabled
+        </label>
+        <button type="submit" class="btn btn-primary btn-sm">Add Instance</button>
+      </div>
+    </form>
+  </div>
+</section>
+
+{% if sync_runs %}
+  <section class="panel">
+    <div class="panel-header"><h2 class="panel-title">Sync History</h2></div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Run</th><th>Status</th><th>Triggered By</th><th>Started</th><th>*arr Items</th><th>Tags Applied</th></tr>
+        </thead>
+        <tbody>
+          {% for run in sync_runs %}
+            <tr>
+              <td>#{{ run.pk }}</td>
+              <td>
+                {% if run.status == 'completed' %}<span class="pill pill-green">Completed</span>
+                {% elif run.status == 'running' %}<span class="pill pill-cyan">Running</span>
+                {% else %}<span class="pill pill-red">Failed</span>{% endif %}
+              </td>
+              <td class="help">{{ run.triggered_by }}</td>
+              <td class="help">{{ run.started_at|date:"Y-m-d H:i:s" }}</td>
+              <td>{{ run.summary.arr_items_synced|default:0 }}</td>
+              <td>{{ run.summary.tags_applied|default:0 }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+{% endif %}
+{% endblock %}
